@@ -2,7 +2,7 @@
 
 | 章节 | 读完后可以验证的问题 |
 |---|---|
-| [架构与模块边界](architecture.md) | 谁保存请求进度，谁选 token，谁执行模型？模型后端和请求缓存接在哪里？ |
+| [架构与模块边界](architecture.md) | 从 CLI 加载 checkpoint 到输出文本经过哪些调用？哪些对象只创建一次，哪些状态按请求释放？ |
 | [逐步运行一次推理循环](engine-step.md) | 为什么一个三 token 的 prompt 可以执行两轮却只产生一个输出？第一次 decode 的位置是多少？ |
 | [CPU 文本模型](cpu-model.md) | 权重如何映射？KV 和 GDN 状态怎样跨块传递？如何复现官方模型的 logits 对照？ |
 

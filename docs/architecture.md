@@ -1,27 +1,65 @@
 # 架构与模块边界
 
-一次自回归生成同时要解决两个问题。引擎要记住每个请求算到了哪个位置，模型要根据已有上下文计算下一个 token 的分布。Engine 管理请求进度，CPU 后端执行 Qwen3.8 文本模型并维护contiguous KV cache 和 GDN 状态。Paged KV Cache和在线服务属于后续实现。
+一次自回归生成同时要解决两个问题。引擎要记住每个请求算到了哪个位置，模型要根据已有上下文计算下一个 token 的分布。Engine 管理请求进度，CPU 后端执行 Qwen3.8 文本模型并维护 contiguous KV cache 和 GDN 状态。Paged KV Cache 和在线服务属于后续实现。
 
-## 一次调用经过哪些模块
+## 从 CLI 启动到生成文本
+
+以当前 Qwen3.8-27B 的 CPU 路径为例，先准备含有 tokenizer、配置和权重分片的本地模型目录，将环境变量 `MODEL_DIR` 指向它。依赖安装见 [CPU 文本模型](cpu-model.md)。
+
+```bash
+python -m myvllm.generate "$MODEL_DIR" 'The capital of France is' --max-new-tokens 2 --token-budget 64
+```
 
 ```mermaid
 sequenceDiagram
-    participant C as 调用方
+    participant C as generate.main
+    participant T as Tokenizer
+    participant L as load_text_model
     participant E as Engine
     participant S as plan_batch
-    participant R as ModelRunner
-    C->>E: add_request(prompt, max_new_tokens)
-    E-->>C: 请求 ID
-    loop 有活跃请求
+    participant R as CPURunner
+    participant M as QwenText
+    C->>T: from_pretrained，encode(prompt)
+    T-->>C: prompt token IDs
+    C->>C: 读取 EOS 设置
+    C->>L: 加载 checkpoint
+    L->>M: 用 text_config 构造模型并绑定权重
+    L-->>C: 可执行的 QwenText
+    C->>R: CPURunner(model)
+    C->>E: Engine(runner)，add_request(tokens)
+    E-->>C: request_id
+    loop engine.has_requests
         C->>E: step()
-        E->>S: 活跃请求与本轮 token 预算
-        S-->>E: 同一阶段的 BatchItem
+        E->>S: 活跃请求与 token 预算
+        S-->>E: BatchItem 序列
         E->>R: execute(batch)
-        R-->>E: 需要采样的请求 ID 与对应 token
-        E->>E: 核对结果、更新进度、移除已结束请求
-        E-->>C: 本轮 TokenEvent 列表
+        R->>M: forward(tokens, position, states)
+        M-->>R: hidden states 与新 KV/GDN 状态
+        opt item.sample
+            R->>M: lm_head(hidden[-1])
+            M-->>R: logits
+            R->>R: argmax 得到 token ID
+        end
+        R-->>E: 本轮采样结果
+        E->>E: 更新 computed 和 generated
+        opt 命中 EOS 或达到输出上限
+            E->>R: release(request_id)
+            E->>E: 移除请求
+        end
+        E-->>C: TokenEvent 列表
     end
+    C->>T: decode(输出 token IDs)
+    T-->>C: 生成文本
+    C->>C: print(text)
 ```
+
+**启动时加载一次。** CLI 先检查参数、编码 prompt，空输入可以在读取大权重前报错。随后读取 `generation_config.json` 中的 EOS 设置，缺省时使用 tokenizer 的 EOS。`load_text_model()` 用 `AutoConfig` 取文本配置，在 meta device 上建立 `QwenText` 的参数形状，再读取 safetensors 分片、校验参数并绑定权重。模型在创建 `CPURunner` 和 `Engine` 时就已就绪。[CLI 入口](../myvllm/generate.py) · [加载与执行](../myvllm/cpu_runner.py)
+
+**每个请求入队一次，每个 step 只算本轮输入。** 上例的 prompt 有 5 个 token，预算 64 足够在第一轮完成 prefill。模型通过 embedding、decoder layers 和 final norm 得到 hidden states；runner 用最后一个位置预测出 token `11751`（` Paris`）。此时 cache 覆盖输入位置 0–4。第二轮才把 `11751` 放在位置 5，带上之前的状态做 decode，得到 token `13`（句点）。长 prompt 若被切块，中间轮仍会更新 cache，事件列表可以为空。[模型 forward](../myvllm/qwen_text.py) · [分块示例](engine-step.md)
+
+**结束时释放请求状态。** 第二个 token 触发输出上限，Engine 调用 `runner.release(request_id)` 释放该请求的 KV/GDN 状态，返回带 `finished=True` 的事件。CLI 收集两轮输出的 `[11751, 13]`，调用 `tokenizer.decode(..., skip_special_tokens=True)`，打印 ` Paris.`。同一个 Engine 实例还可以接收后续请求，继续使用已加载的模型。[请求生命周期](../myvllm/engine.py)
+
+## 模块接口与状态归属
 
 | 入口 | 输入 → 输出 | 状态归属 |
 |---|---|---|

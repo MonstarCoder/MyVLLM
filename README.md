@@ -6,7 +6,7 @@ MyVLLM 是面向 **Qwen3.8-27B 纯文本生成**的推理引擎，目前处于�
 
 ## 开发入口
 
-阅读[架构与学习文档](docs/README.md)了解引擎的执行流程。运行 `python -m unittest discover -s tests -v` 验证请求调度。关键改动的文档要求见[开发约定](AGENTS.md)。
+首次阅读可从[模型加载到文本生成的完整调用链](docs/architecture.md#从-cli-启动到生成文本)开始，再从[文档目录](docs/README.md)进入各模块。运行 `python -m unittest discover -s tests -v` 验证请求调度。关键改动的文档要求见[开发约定](AGENTS.md)。
 
 ## 功能清单
 
