@@ -35,6 +35,12 @@ top-p 也称 nucleus sampling。从概率最高的候选开始依次累加，第
 
 回到 T=1，设置 `top_k=2, top_p=0.65`。top-k 先留下「茶」「咖啡」，此时「茶」在剩余候选里占 66.7%，单独就达到了 65% 的阈值，因此必选「茶」。如果关闭 top-k，只用同样的 top-p，原分布中「茶」占 60%，还要把「咖啡」留下。判断 top-p 时，分母取决于前一步有哪些候选。
 
+### 候选有三个，为什么只返回一个 token？
+
+仍以「茶」「咖啡」「水」的最终概率 60%、30%、10% 为例。可以把一次随机抽样理解为在 `[0, 1)` 内均匀取一个数：茶占 `[0, 0.6)`，咖啡占 `[0.6, 0.9)`，水占 `[0.9, 1)`。若取到 0.73，这轮就选「咖啡」。每个数恰好落入一个区间，落入每段的概率等于这段的长度。
+
+MyVLLM 的随机路径在 `Sampler.sample()` 内调用 `torch.multinomial(weights, 1, generator=generator)`。第二个参数指定只抽一个索引，Sampler 将它映射回 token ID 并直接返回。调用方拿这个 ID 继续 decode。每条序列整段最多输出几个 token，由请求的 `max_new_tokens` 控制。[Sampler 实现](../myvllm/sampler.py) · [请求结束条件](../myvllm/engine.py)
+
 ## 如何调用
 
 命令行接收文本。省略采样参数时沿用 greedy，与已有生成示例一致。下面的例子启用随机采样，其中 `MODEL_DIR` 指向包含权重和 tokenizer 的 checkpoint 目录。
@@ -76,6 +82,40 @@ Qwen3.8-27B 的 lm_head 输出 248320 项，tokenizer 定义的连续 ID 为 0 �
 4. 对 top-p，只有**排在当前候选前面**的候选已经达到阈值，才将当前权重置零。torch.multinomial 按剩余权重抽取一个索引；经过排序时还要通过索引表映射回原始 token ID。[实现](../myvllm/sampler.py) · [参数校验](../myvllm/sampling_params.py)
 
 当前实现是单行 logits 的正确性基线。greedy 只需扫描词表一次。启用 top-p 或有效的 top-k 时采用完整的稳定排序，便于检查累计概率和同分边界，排序成本随词表大小 V 约为 O(V log V)。
+
+## GPU 上的批量采样
+
+以 vLLM v0.10.2 的 V1 Sampler 为例。普通自回归 decode 中，设本轮需要采样的序列数为 B，词表大小为 V，logits 的形状为 `[B, V]`。每行带有自己的采样参数，返回的 token ID 形状为 `[B, 1]`。例如两条序列都得到上面的 60%、30%、10%，第一条用 greedy，第二条用随机采样，这轮完全可能分别得到「茶」和「咖啡」。[vLLM 批量输出](https://github.com/vllm-project/vllm/blob/v0.10.2/vllm/v1/sample/sampler.py#L105-L115)
+
+| 批次中的请求策略 | 这个版本怎样选出每行的 token |
+|---|---|
+| 全部 greedy | 对处理后的 logits 沿词表维取 `argmax` 并提前返回。softmax 保持分数排名，因此选最高分时可以省去它。 |
+| 全部随机采样 | 按行应用 temperature 和启用的过滤器，从各行的候选分布抽取一个 ID。 |
+| 两种策略混合 | 计算 greedy 和随机采样两组结果，再用 `torch.where` 按每行的 temperature 选用对应的 ID。 |
+
+一次前向可以服务采样策略不同的请求。策略决定这一行最终采用哪个 ID，batch 大小决定一共返回多少行。[vLLM 分支与混合批次处理](https://github.com/vllm-project/vllm/blob/v0.10.2/vllm/v1/sample/sampler.py#L124-L175)
+
+### 为什么随机路径最后也可以用 argmax？
+
+vLLM 这个版本的一条原生路径会给每个候选独立生成一个指数随机数 `eᵢ ~ Exp(1)`，计算 `argmaxᵢ(pᵢ / eᵢ)`。这里的 `pᵢ` 是过滤后候选的概率。每次抽样都会生成新的随机数，所以同一行概率可以选出不同的 ID。各候选的除法可以并行，最后沿词表维取一个索引。这段实现的工程动机是避开该版本直接调用 `torch.multinomial` 时产生的 CPU–GPU 同步。[vLLM 原生随机采样](https://github.com/vllm-project/vllm/blob/v0.10.2/vllm/v1/sample/ops/topk_topp_sampler.py#L182-L202)
+
+为什么这样仍按原概率抽样？对每个正权重候选，把 `eᵢ / pᵢ` 看作等待时间，它服从速率为 `pᵢ` 的指数分布。取等待时间最短的候选，等价于取 `pᵢ / eᵢ` 最大的候选。独立指数变量中，第 i 项最先到达的概率为 `pᵢ / Σpⱼ`。因此在 6∶3∶1 的例子中，「咖啡」有 30% 的机会胜出。
+
+下面用 PyTorch 在同一组固定权重上独立抽取 10 万次。每行模拟一次抽样，打印的三个频率应接近 0.6、0.3、0.1。可以在已安装模型依赖的环境中直接运行。
+
+```python
+import torch
+
+weights = torch.tensor([6., 3., 1.])
+rng = torch.Generator().manual_seed(7)
+noise = torch.empty(100_000, 3).exponential_(generator=rng)
+ids = (weights / noise).argmax(dim=1)
+print(torch.bincount(ids, minlength=3) / ids.numel())
+```
+
+### 怎样验证未来的 GPU Sampler？
+
+MyVLLM 当前的单行 Sampler 提供正确性基线。验证 GPU 批量实现时，可先将相同的固定 logits 分别送入两条路径。greedy 逐行核对 token ID，覆盖最高分并列的情况。随机采样先检查过滤后的候选集合和权重，再从**同一行**反复抽样，确认被屏蔽的 ID 从未出现，其余 ID 的频率接近预期。用固定 logits 可以避免后续上下文随生成结果改变，进而干扰分布对照。不同算法即使用同一个 seed，也可能消耗不同的随机数并产生不同的 token 序列。[MyVLLM 采样测试](../tests/test_sampler.py) · [vLLM 对不同采样路径统计等价性的说明](https://github.com/vllm-project/vllm/blob/v0.10.2/vllm/v1/sample/ops/topk_topp_sampler.py#L204-L220)
 
 ## RNG 和请求状态怎样配合
 
