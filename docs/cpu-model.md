@@ -1,6 +1,6 @@
-# 从 checkpoint 到第二个生成 token
+# CPU 参考实现与数值验证
 
-这条路径使用 PyTorch 的普通张量算子执行 Qwen3.8-27B 的文本主干。第一步用整段 prompt 得到下一个 token；第二步只送入这个新 token，继续使用前一步的逐层状态。两步分别检验权重、位置和缓存。该实现为 PagedAttention 和 fused kernels 提供数值基线。
+从 checkpoint 加载到生成第二个 token，CPU 参考实现使用 PyTorch 的普通张量算子执行 Qwen3.8-27B 的文本主干。第一步用整段 prompt 得到下一个 token；第二步只送入这个新 token，继续使用前一步的逐层状态。两步分别检验权重、位置和缓存。该实现为 PagedAttention 和 fused kernels 提供数值基线。
 
 ```mermaid
 flowchart TD
@@ -27,7 +27,9 @@ full attention 保存形状为 `[num_kv_heads, seq_len, head_dim]` 的 K 和 V�
 
 GDN 保存两部分。conv state 保存最近 `kernel_size - 1` 个原始投影；新块与这段历史拼接后，跨块的第一个 token 也有完整左上下文。recurrent state S 使用 FP32，形状为 `[value 头数, key 维度, value 维度]`。对每个 token，先按学习到的衰减系数缩放 S，用 k 读取预测值，再以 beta 调节的预测误差更新 S，最后用 q 读取输出。拆成多个块时，两类状态都按请求 ID 传给下一步。
 
-CPURunner 在一轮内依次执行请求，先收集全部新状态，再更新请求表。计算新状态时保留旧张量，因此同批较晚的请求报错时，较早的请求还能从原位置重试。中间 prefill 块保留状态并跳过输出投影，完整 prompt 的末位置和每次 decode 才投影到词表。得到的 logits 交给 [Sampler](sampling.md)，默认使用 greedy。Engine 判定 EOS 或达到输出上限时调用 release。[请求执行](../myvllm/cpu_runner.py) · [请求结束](../myvllm/engine.py)
+用 Python 装配这个后端时，文本生成使用 `CPURunner(model, tokenizer_vocab_size=len(tokenizer))`，只处理模型 token ID 时可以省略词表大小，使用完整的输出行。
+
+`CPURunner` 在一轮内依次执行请求，先收集全部新状态，再更新请求表。计算新状态时保留旧张量，因此同批较晚的请求报错时，较早的请求还能从原位置重试。中间 prefill 块保留状态并跳过输出投影，完整 prompt 的末位置和每次 decode 才投影到词表。得到的 logits 交给 [Sampler](sampling.md)，默认使用 greedy。Engine 判定 EOS 或达到输出上限时调用 release。[请求执行](../myvllm/cpu_runner.py) · [请求结束](../myvllm/engine.py)
 
 ## 复现生成与数值验证
 

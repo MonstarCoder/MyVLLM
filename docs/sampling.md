@@ -4,7 +4,7 @@
 
 ## 如何调用
 
-命令行接收文本。省略采样参数时沿用 greedy，与已有生成示例一致。下面的例子启用随机采样，使用与 CPU 模型章节相同的模型目录。
+命令行接收文本。省略采样参数时沿用 greedy，与已有生成示例一致。下面的例子启用随机采样，其中 `MODEL_DIR` 指向包含权重和 tokenizer 的 checkpoint 目录。
 
 ```bash
 python -m myvllm.generate "$MODEL_DIR" 'The capital of France is' \
@@ -35,7 +35,7 @@ while engine.has_requests:
 
 ## 一行 logits 如何变成 token ID
 
-Qwen3.8-27B 的 lm_head 输出 248320 项，tokenizer 定义的连续 ID 为 0 到 248076。CLI 将包含 added tokens 的 `len(tokenizer)` 传给 CPURunner。runner 在采样前切出前 248077 项，保留 EOS 等有效 special token。直接用 Python 装配文本生成时同样传入 `CPURunner(model, tokenizer_vocab_size=len(tokenizer))`。只处理模型 token ID 时，构造函数默认使用整行。完整 logits 仍可用于数值对照。
+Qwen3.8-27B 的 lm_head 输出 248320 项，tokenizer 定义的连续 ID 为 0 到 248076。CLI 初始化执行后端时传入包含 added tokens 的 `len(tokenizer)`。采样前，后端只把前 248077 项交给 Sampler，EOS 等有效 special token 仍在候选范围内。这样每个候选 ID 都有对应的 tokenizer 词条，完整 logits 也可用于数值对照。[文本生成入口](../myvllm/generate.py)
 
 1. 输入是一维浮点 Tensor，索引就是 token ID。负无穷表示屏蔽候选，至少需要一个有限分数；含 NaN、正无穷或全被屏蔽的行会报错。greedy 直接取 argmax，同分时选最小的 ID。
 2. 启用过滤时，按原始分数稳定降序排序，top-k 保留前 k 项。同分时保持 token ID 的原顺序。对原始分数排序能避免极高 temperature 把不同分数舍入到同一个值，改变候选集合。
@@ -48,7 +48,7 @@ Qwen3.8-27B 的 lm_head 输出 248320 项，tokenizer 定义的连续 ID 为 0 �
 
 ## RNG 和请求状态怎样配合
 
-SamplingParams 随 Request 进入调度器，再随 BatchItem 传给 runner。中间 prefill chunk 的 sample 标记为假，跳过 lm_head 和采样；结束 prefill 或执行 decode 时才需要选 token。每个随机请求第一次抽样时初始化一个 torch.Generator。直接调用 Sampler.sample 时，带 seed 的随机策略需要显式传入已经初始化的 generator，连续抽样复用同一个实例。后续 step 使用该请求已提交的 RNG 状态副本，整批执行成功后与 KV/GDN 状态一起提交；请求结束时一并释放。这样同批另一个请求执行失败，重试不会悄悄跳过一次已提交请求的随机数。未指定 seed 且首次抽样就失败时，重试会重新初始化 RNG。[执行后端](../myvllm/cpu_runner.py) · [调度器](../myvllm/scheduler.py)
+SamplingParams 随 Request 进入调度器，再随 BatchItem 传给 runner。中间 prefill chunk 的 sample 标记为假，跳过 lm_head 和采样；结束 prefill 或执行 decode 时才需要选 token。参考实现为每个随机请求在第一次抽样时初始化一个 `torch.Generator`。直接调用 Sampler.sample 时，带 seed 的随机策略需要显式传入已经初始化的 generator，连续抽样复用同一个实例。后续 step 使用该请求已提交的 RNG 状态副本，整批执行成功后与 KV/GDN 状态一起提交；请求结束时一并释放。这样同批另一个请求执行失败，重试不会悄悄跳过一次已提交请求的随机数。未指定 seed 且首次抽样就失败时，重试会重新初始化 RNG。[执行后端](../myvllm/cpu_runner.py) · [调度器](../myvllm/scheduler.py)
 
 固定 seed 可以重放相同 logits、实现和运行环境下的抽样序列。改变模型精度、后端或 PyTorch 版本时，logits 或随机算法可能变化。EOS 由 Engine 在选出 token 后检查；EOS 也计入输出 token 数。
 

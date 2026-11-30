@@ -1,6 +1,6 @@
 <h1><img src="assets/myvllm-logo.png" alt="" width="88" height="88" align="absmiddle"> MyVLLM</h1>
 
-MyVLLM 是面向 **Qwen3.8-27B 纯文本生成**的推理引擎，目前处于开发阶段。权重使用 BF16，Gated DeltaNet（GDN）的 recurrent state按模型配置使用 FP32。[模型配置](https://huggingface.co/Qwen/Qwen3.8-27B/blob/main/config.json)
+MyVLLM 是面向 **Qwen3.8-27B 纯文本生成**的推理引擎，以 GPU 为主要推理与性能优化目标。当前可运行的 CPU 参考实现用于验证模型和生成结果。权重使用 BF16，Gated DeltaNet（GDN）的 recurrent state 按模型配置使用 FP32。[模型配置](https://huggingface.co/Qwen/Qwen3.8-27B/blob/main/config.json)
 
 后续计划支持 **Qwen3.6-35B-A3B** 的纯文本生成，并用该模型验证 Expert Parallelism（EP）。
 
