@@ -57,7 +57,7 @@ sequenceDiagram
 
 **启动时加载一次。** CLI 先检查参数、编码 prompt，空输入可以在读取大权重前报错。随后读取 `generation_config.json` 中的 EOS 设置，缺省时使用 tokenizer 的 EOS。`load_text_model()` 用 `AutoConfig` 取文本配置，在 meta device 上建立 `QwenText` 的参数形状，再读取 safetensors 分片、校验参数并绑定权重。CLI 随后用模型初始化执行后端，将后端实例传给 Engine。[CLI 入口](../myvllm/generate.py) · [加载与执行](../myvllm/cpu_runner.py)
 
-**每个请求入队一次，每个 step 只算本轮输入。** 上例的 prompt 有 5 个 token，预算 64 足够在第一轮完成 prefill。模型通过 embedding、decoder layers 和 final norm 得到 hidden states；runner 用最后一个位置预测出 token `11751`（` Paris`）。此时 cache 覆盖输入位置 0–4。第二轮才把 `11751` 放在位置 5，带上之前的状态做 decode，得到 token `13`（句点）。长 prompt 若被切块，中间轮仍会更新 cache，事件列表可以为空。[模型 forward](../myvllm/qwen_text.py) · [分块示例](engine-step.md)
+**每个请求入队一次，每个 step 只算本轮输入。** 上例的 prompt 有 5 个 token，预算 64 足够在第一轮完成 prefill。模型通过 embedding、decoder layers 和 final norm 得到 hidden states；runner 用最后一个位置预测出 token `11751`（` Paris`）。此时 cache 覆盖输入位置 0–4。第二轮才把 `11751` 放在位置 5，带上之前的状态做 decode，得到 token `13`（句点）。长 prompt 若被切块，中间轮仍会更新 cache，事件列表可以为空。[层内计算与缓存形状](model-forward.md) · [分块示例](engine-step.md)
 
 **结束时释放请求状态。** 第二个 token 触发输出上限，Engine 检查后端是否提供 `release` 钩子，本例通过 `runner.release(request_id)` 释放该请求的 KV/GDN 状态，返回带 `finished=True` 的事件。CLI 收集两轮输出的 `[11751, 13]`，调用 `tokenizer.decode(..., skip_special_tokens=True)`，打印 ` Paris.`。同一个 Engine 实例还可以接收后续请求，继续使用已加载的模型。[请求生命周期](../myvllm/engine.py)
 

@@ -58,3 +58,15 @@ python -m unittest discover -s tests -v
 | decode，位置 6 | 198 / 198 | 0.125000 | 0.017827 |
 
 三个位置的 greedy 选择一致，BF16 logits 存在可测的数值差异。本次记录覆盖单条短 prompt。FP32 小配置用严格容差检验公式及分块一致性；真实 BF16 数据用于追踪整个模型的累计误差。CPU 后端按请求串行执行，持续拼接 KV，并对 GDN 逐 token 递推，正式性能对测另行进行。
+
+## 怎样解读两种数值验证
+
+| | FP32 小模型测试 | BF16 checkpoint 对照脚本 |
+|---|---|---|
+| 对齐输入 | 固定同一组权重和 7 个 token。Transformers 一次前向整段重算，MyVLLM 按 2、3、1、1 个 token 切块并复用状态。 | Transformers 先执行 prefill，再逐步使用自己的 greedy token 做 decode。脚本保存每轮输入和末位置 logits，MyVLLM 重放这组输入。 |
+| 比较范围 | 比较全部 7 个位置，每个位置覆盖整个词表。 | 比较每轮最后一个输入位置的整行 logits。输出的 position 是这段输入的起点，prefill 打印 position=0 时，实际比较的是 prompt 的末位置。 |
+| 怎样判断 | 每个元素满足 `abs(actual - expected) <= 2e-5 + 2e-4 * abs(expected)` 才通过。某个非最高分 token 超过容差，也会触发断言。 | 报告双方 argmax、整行绝对差的最大值和平均值。这是一次测量，脚本只打印指标；表中的误差值来自指定权重和输入。 |
+
+例如表中的第一轮，两边都选中了 ID 11751，但至少有一个词表位置的分数相差 0.125。max_abs 能捕捉单个分数的偏移，mean_abs 描述整行平均偏移。仅凭这两个数无法确定是哪一层产生误差。回放参考模型的 token 很重要：一旦两边各自采样并把不同的 token 喂回去，下一轮的误差就同时包含输入差异。
+
+排查时先找**第一个出现偏差的位置**。如果用小模型整段对齐，而同一输入切块后在第二块开头超出容差，可以从该位置的 RoPE、causal mask 和跨块传入的 KV/GDN 状态查起。一次固定输入的 logits 对照能复现这些问题；端到端生成的文本则额外依赖 Sampler 和终止条件。[小模型断言](../tests/test_cpu_model.py) · [真实权重对照脚本](../scripts/compare_cpu_logits.py) · [分块前向的可运行示例](model-forward.md#复现两次-forward)

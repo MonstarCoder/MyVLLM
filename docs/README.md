@@ -3,8 +3,9 @@
 | 章节 | 读完后可以验证的问题 |
 |---|---|
 | [架构与模块边界](architecture.md) | 从 CLI 加载 checkpoint 到输出文本经过哪些调用？哪些对象只创建一次，哪些状态按请求释放？ |
-| [逐步运行一次推理循环](engine-step.md) | 为什么一个三 token 的 prompt 可以执行两轮却只产生一个输出？第一次 decode 的位置是多少？ |
-| [CPU 参考实现与数值验证](cpu-model.md) | 权重如何映射？KV 和 GDN 状态怎样跨块传递？如何复现官方模型的 logits 对照？ |
+| [逐步运行一次推理循环](engine-step.md) | 为什么一个三 token 的 prompt 可以执行两轮却只产生一个输出？多请求怎样共享预算、提交状态和重试？ |
+| [DecoderLayer、full attention 与 GDN](model-forward.md) | 一个 token 经过哪些运算？KV cache 存几个头？GDN 的两份状态分别怎样跨块更新？ |
+| [CPU 参考实现与数值验证](cpu-model.md) | 权重如何映射？KV 和 GDN 状态怎样跨块传递？如何复现并解读两种 logits 对照？ |
 | [Sampler 与逐请求采样](sampling.md) | 一行 logits 怎样选出一个 token？GPU 如何批量执行不同策略？请求交错和重试会怎样影响 seed？ |
 
 先读架构，再运行第二篇的示例并对照逐轮记录。功能完成情况集中维护在[项目清单](../README.md)。
