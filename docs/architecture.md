@@ -1,6 +1,6 @@
 # 架构与模块边界
 
-一次自回归生成同时要解决两个问题。引擎要记住每个请求算到了哪个位置，模型要根据已有上下文计算下一个 token 的分布。Engine 管理请求进度，CPU 后端执行 Qwen3.8 文本模型并维护连续 KV 和 GDN 状态。分页缓存和在线服务属于后续实现。
+一次自回归生成同时要解决两个问题。引擎要记住每个请求算到了哪个位置，模型要根据已有上下文计算下一个 token 的分布。Engine 管理请求进度，CPU 后端执行 Qwen3.8 文本模型并维护contiguous KV cache 和 GDN 状态。Paged KV Cache和在线服务属于后续实现。
 
 ## 一次调用经过哪些模块
 
@@ -40,8 +40,10 @@ sequenceDiagram
 
 ## 接入模型和缓存的位置
 
-CPU 后端用 BatchItem 的逻辑位置生成位置编码，并用请求 ID 查找逐层状态。全注意力需要历史 token 的 K/V，GDN 需要对应边界的卷积状态与递归状态。因此调度器应保留逻辑 token 位置，物理页号和状态槽交给缓存管理器。每次接入真实缓存都需要定义分配、执行成功后提交、失败处理和请求结束时释放的顺序。
+CPU 后端用 BatchItem 的逻辑位置生成位置编码，并用请求 ID 查找逐层状态。full attention 需要历史 token 的 K/V，GDN 需要同一边界的 conv state 和 recurrent state。因此调度器应保留逻辑 token 位置，物理页号和状态槽交给缓存管理器。每次接入真实缓存都需要定义分配、执行成功后提交、失败处理和请求结束时释放的顺序。
 
-以未来的前缀复用为例，同一个请求若有前 512 个 token 的 KV，却只有位置 384 的有效 GDN 快照，可从前 384 个 token 的共同边界恢复。下一步输入的零基位置是 384。恢复时若把较早的状态配上较晚的输入，形状通常依然合法，但后续 logits 会偏离完整重算。后续章节应以共享前缀分叉的实例验证这一点。
+Paged KV Cache 管理 K/V 的存储位置，PagedAttention 通过 block table 读取这些 K/V 来计算 attention。例如 block size 为 4、请求的 block table 为 `[7, 2]` 时，逻辑位置 5 位于物理块 2 的 offset 1。该位置的 query 读取块 7 的四个槽和块 2 的前两个槽。当前 CPU 路径使用 `torch.cat` 扩展 contiguous KV cache，可作为接入 PagedAttention 时的数值基线。[当前实现](../myvllm/qwen_text.py) · [PagedAttention 论文](https://arxiv.org/abs/2309.06180)
+
+以计划中的 prefix caching 为例，同一个请求若有前 512 个 token 的 KV，却只有位置 384 的有效 GDN 快照，可从前 384 个 token 的共同边界恢复。下一步输入的零基位置是 384。恢复时若把较早的状态配上较晚的输入，形状通常依然合法，但后续 logits 会偏离完整重算。后续章节应以共享前缀分叉的实例验证这一点。
 
 当前可运行的状态轨迹见[推理循环](engine-step.md)。真实权重的加载、状态形状和 logits 对照实验见 [CPU 文本模型](cpu-model.md)。
