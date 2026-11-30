@@ -41,6 +41,36 @@ flowchart TD
 
 **真正留到下一轮的内容。** decode 时先把当前位置旋转好的 K 和投影后的 V 追加到各自的历史张量，再为本轮计算调用 `repeat_interleave`。返回的 `AttentionState(k, v)` 使用扩展前的两个 KV heads。若把扩展到 4 头的张量存回去，本例缓存元素数会翻倍，下一轮追加 2 头的新 K/V 时也会出现形状冲突。后续 Paged KV Cache 需要保留同样的值、逻辑位置和可见范围。[GatedAttention 实现](../myvllm/qwen_text.py)
 
+### 27B 模型每个 token 的 KV 占多少空间？
+
+按单个请求、完整模型计算。每个 full attention 层为每个已处理的 token 保存一份 K 和一份 V，各有 `num_key_value_heads × head_dim` 个元素。Qwen3.8-27B 的 64 层中有 16 层 full attention，其余 48 层使用 GDN。full attention 有 24 个 Q heads、4 个 KV heads，head dimension 为 256。沿用 checkpoint 的 BF16 精度，每个元素占 2 字节。[固定 revision 的 text_config](https://huggingface.co/Qwen/Qwen3.8-27B/blob/37561816e66b5b9153b1b64c10968c18c1e6f4a0/config.json)
+
+| 范围 | 计算 | KV 数据量 |
+|---|---|---:|
+| 一个 token、一层 full attention | 2 个张量（K、V）× 4 个 KV heads × 256 维 × 2 字节 | 4 KiB |
+| 一个 token、所有 full attention 层 | 16 层 × 4 KiB | 64 KiB |
+| 一个请求已处理 4,096 个 token | 4,096 × 64 KiB | 256 MiB |
+
+KiB 和 MiB 分别表示 2¹⁰ 和 2²⁰ 字节。将 Q heads 误填为 24 会把容量高估 6 倍。GDN 的定长状态、模型权重和 attention 临时张量另计。可将 `MODEL_DIR` 指向该 checkpoint，用下面的命令核对配置和容量，只需读取配置文件。
+
+```bash
+python - <<'PYKV'
+import json
+import os
+from pathlib import Path
+
+cfg = json.loads((Path(os.environ["MODEL_DIR"]) / "config.json").read_text())["text_config"]
+layers = cfg["layer_types"].count("full_attention")
+assert cfg["dtype"] == "bfloat16"
+bytes_per_token = layers * 2 * cfg["num_key_value_heads"] * cfg["head_dim"] * 2
+print(layers, bytes_per_token, 4096 * bytes_per_token // 2**20)
+PYKV
+```
+
+预期输出为 `16 65536 256`。**容量增加和复制量是两笔账。** 从 4,096 到 4,097 个已处理 token，持久 KV 只增加 64 KiB。但当前每层分别用 `torch.cat` 为 K 和 V 建立新张量：旧 KV 的 256 MiB 需要读出并写入新张量，新 token 的 64 KiB 也写入其中。按源和目的分别计数，单是迁移这 256 MiB 历史数据就涉及 256 MiB 逻辑读取和 256 MiB 逻辑写入，合计 512 MiB。追加完成后，新张量合计承载 256 MiB + 64 KiB。这些数值按张量形状计算，实际设备带宽和峰值内存需要单独测量。[追加 K/V 的实现](../myvllm/qwen_text.py)
+
+连续逐 token decode 时，若起始长度为 L，再处理 N 个 token，第 j 步（从 0 起）要搬移 L+j 个历史位置，累计为 `64 KiB × (N × L + N × (N − 1) / 2)`。这解释了为什么适合用固定大小的块：新 K/V 写入空闲槽位，旧块保持原位。attention 计算仍需读取可见的历史 K/V，分页消除的是为了扩展存储而发生的整段复制。[分页寻址示例](architecture.md#接入模型和缓存的位置)
+
 ## GatedDeltaNet 怎样跨过 chunk 边界
 
 GDN 先从 hidden states 投影出 Q/K/V 的原始通道。小配置有 2 个 key heads 和 4 个 value heads，key 和 value 的 head dimension 都是 8，因此原始投影有 `2 × 2 × 8 + 4 × 8 = 64` 个通道。下一轮要接着两种不同的计算继续。
@@ -63,6 +93,18 @@ GDN 先从 hidden states 投影出 Q/K/V 的原始通道。小配置有 2 个 ke
 | 读取 | output = S_newᵀ q | 3 |
 
 decay 控制旧信息保留多少，beta 控制当前 value 与预测值的差距要写入多少。循环读出的是**已写入当前 token** 的状态，随后还有按 head 的归一化、SiLU gate 和输出投影。若在 chunk 边界清空 memory，例子里从 S=0 开始，读出的值就会变成 2.5。若只清空 history，新块第一个 token 的卷积就可能改变，继而改变 q、k、v。两类遗漏的状态形状仍然可以完全合法，要用数值比较发现。[GatedDeltaNet 与 DeltaNorm](../myvllm/qwen_text.py)
+
+## BF16 和 FP32 怎样贯穿一次 forward
+
+以本页固定 revision 的 BF16 文本权重为例。加载器保留 checkpoint 参数的 dtype。BF16 每个元素占 2 字节，适合保存大规模权重和随序列增长的 KV。FP32 每个元素占 4 字节，有更多有效位，代码在归一化、概率计算和反复累积的状态更新中显式采用它。下表追踪的是 PyTorch 张量的输入、输出和保存类型；矩阵乘法 kernel 的内部累加精度取决于后端。[参数加载](../myvllm/cpu_runner.py) · [模型算子](../myvllm/qwen_text.py)
+
+| 路径 | dtype 怎样变化 | 结果用在哪里 |
+|---|---|---|
+| embedding、DecoderLayer、MLP | 整数 token ID 查 BF16 embedding。普通 RMSNorm 把输入和缩放权重转 FP32，算完均方、归一化和缩放后转回输入 dtype。线性投影和 residual 的输出为 BF16。 | BF16 hidden states 传给下一层。权重由各请求共用。 |
+| full attention | Q/K 按 head 归一化。RoPE 的角度在 FP32 中计算，sin/cos 转回 Q/K 的 dtype。K/V 和 attention scores 为 BF16，mask 后的 softmax 显式输出 FP32 权重，再转回 V 的 dtype 做加权求和。 | 跨轮保存 BF16 K/V。softmax 权重只用于当前 forward。 |
+| GDN 卷积与递推 | 原始投影和 conv history 为 BF16。卷积后 q/k 转 FP32 做 L2 归一化，v 也转 FP32。decay 在 FP32 中计算，beta 由投影结果先做 sigmoid 再转 FP32。衰减、预测和修正都在 FP32 memory 上执行。 | 跨轮同时保存 BF16 history 与 FP32 memory。保留更多有效位可以减少多次状态更新中的舍入误差。 |
+| GDN 输出与 lm_head | 每步从 memory 读出的结果堆叠后转回 hidden dtype。DeltaNorm 内部用 FP32 归一化，转回后乘权重，再与 FP32 的 SiLU gate 相乘并转回 BF16。经输出投影、后续层及 final RMSNorm，末位置通过 lm_head 得到 BF16 logits。 | 对读出结果的转换保留了供下一轮使用的 FP32 memory。logits 交给 Sampler。 |
+| Sampler | greedy 直接对 logits 取 argmax。随机路径通常在 FP32 中缩放分数，在极端 temperature 或输入为 FP64 时用 FP64 做缩放，随后以 FP32 做 softmax、累计概率和抽样权重计算。 | 返回一个整数 token ID。需要可复现的后续随机抽样时，由执行后端保存该请求的 RNG 状态。[采样实现](../myvllm/sampler.py) |
 
 ## 复现两次 forward
 
@@ -101,3 +143,21 @@ with torch.inference_mode():
 ```
 
 预期输出为 `torch.Size([3, 96])`。最后的断言比较三个位置、每个位置的全部 96 个分数。即使最高分的 token 恰好相同，超出容差的 logits 偏差也会触发断言。
+
+### 在同一小模型上检查 dtype
+
+接着运行下面的代码，把上例模型转为 BF16，再从空状态做 prefill 和一次 decode。这样可以同时观察保留到下一轮的缓存和交给 Sampler 的 logits。小模型只有一层 full attention，每个 token 的 KV 数据量应为 `2 × 2 × 16 × 2 = 128` 字节。
+
+```python
+model = model.to(torch.bfloat16)
+with torch.inference_mode():
+    _, states = model(tokens[:2])
+    hidden, (delta, kv) = model(tokens[2:], position=2, states=states)
+    logits = model.lm_head(hidden[-1])
+    assert model.embed_tokens.weight.dtype == hidden.dtype == logits.dtype == torch.bfloat16
+    assert kv.keys.dtype == kv.values.dtype == delta.history.dtype == torch.bfloat16
+    assert delta.memory.dtype == torch.float32
+    print(kv.keys.nbytes + kv.values.nbytes, delta.history.dtype, delta.memory.dtype)
+```
+
+预期输出为 `384 torch.bfloat16 torch.float32`。384 字节对应三个已处理位置的有效 K/V 元素。若修改模型精度或缓存布局，可重新核对这些边界，并用逐位置 logits 对照检查数值影响。
