@@ -19,13 +19,14 @@ sequenceDiagram
     participant S as plan_batch
     participant R as CPURunner
     participant M as QwenText
+    participant P as Sampler
     C->>T: from_pretrained，encode(prompt)
     T-->>C: prompt token IDs
     C->>C: 读取 EOS 设置
     C->>L: 加载 checkpoint
     L->>M: 用 text_config 构造模型并绑定权重
     L-->>C: 可执行的 QwenText
-    C->>R: CPURunner(model)
+    C->>R: CPURunner(model，tokenizer_vocab_size)
     C->>E: Engine(runner)，add_request(tokens)
     E-->>C: request_id
     loop engine.has_requests
@@ -38,7 +39,8 @@ sequenceDiagram
         opt item.sample
             R->>M: lm_head(hidden[-1])
             M-->>R: logits
-            R->>R: argmax 得到 token ID
+            R->>P: logits，本请求的 SamplingParams 和 RNG
+            P-->>R: token ID
         end
         R-->>E: 本轮采样结果
         E->>E: 更新 computed 和 generated
@@ -65,7 +67,7 @@ sequenceDiagram
 |---|---|---|
 | [Engine.add_request](../myvllm/engine.py) | prompt token ID、输出上限 → 请求 ID | 引擎保存 prompt 的不可变副本，分配单调递增的 ID。外部修改原始列表不会更改排队中的输入。 |
 | [plan_batch](../myvllm/scheduler.py) | 活跃请求、每轮 token 预算 → 一组 BatchItem | 调度器只读请求。每个条目给出请求 ID、本轮 token、起始逻辑位置、阶段和采样标记。 |
-| [ModelRunner.execute](../myvllm/engine.py) | 整批 BatchItem → 按请求 ID 索引的采样结果 | 执行接口允许后端对 token 做批处理。测试提供确定性算术后端，CPU 模型后端负责前向与 greedy 采样。 |
+| [ModelRunner.execute](../myvllm/engine.py) | 整批 BatchItem → 按请求 ID 索引的采样结果 | 执行接口允许后端对 token 做批处理。测试提供确定性算术后端，CPU 模型后端执行前向，Sampler 按请求参数选取 token。 |
 | [Engine.step](../myvllm/engine.py) | 后端结果 → 零个或多个 TokenEvent | 引擎核对返回的请求集合，更新进度，在 EOS 或输出长度达到上限时移除请求。 |
 
 这样划分有两个直接作用。第一，同一份批次计划可以用确定性后端检查位置、归属和终止条件，也可以交给模型做数值验证。第二，以请求 ID 关联结果，允许批次中只有部分请求需要采样。如果按返回列表的下标分配结果，未完成 prefill 的请求容易领到其他请求的 token。

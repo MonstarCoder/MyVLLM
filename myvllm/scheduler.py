@@ -4,6 +4,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import Enum
 
+from .sampling_params import SamplingParams
+
 
 class Phase(Enum):
     PREFILL = "prefill"
@@ -18,6 +20,7 @@ class Request:
     computed: int = 0
     generated: int = 0
     last_token: int | None = None
+    sampling_params: SamplingParams = SamplingParams()
 
 
 @dataclass(frozen=True)
@@ -27,6 +30,7 @@ class BatchItem:
     position: int
     token_ids: tuple[int, ...]
     sample: bool
+    sampling_params: SamplingParams = SamplingParams()
 
 
 def plan_batch(requests: Iterable[Request], token_budget: int) -> tuple[BatchItem, ...]:
@@ -44,7 +48,7 @@ def plan_batch(requests: Iterable[Request], token_budget: int) -> tuple[BatchIte
             assert request.last_token is not None
             tokens = (request.last_token,)
             sample = True
-        batch.append(BatchItem(request.request_id, phase, start, tokens, sample))
+        batch.append(BatchItem(request.request_id, phase, start, tokens, sample, request.sampling_params))
         token_budget -= len(tokens)
         if token_budget == 0:
             break

@@ -1,4 +1,4 @@
-"""Load a local BF16 checkpoint and execute greedy requests on CPU."""
+"""Load a local BF16 checkpoint and execute requests on CPU."""
 from pathlib import Path
 
 import torch
@@ -6,6 +6,7 @@ from safetensors import safe_open
 from transformers import AutoConfig
 
 from .qwen_text import LayerState, QwenText
+from .sampler import Sampler
 from .scheduler import BatchItem
 
 
@@ -38,22 +39,37 @@ def load_text_model(directory: Path) -> QwenText:
 
 
 class CPURunner:
-    def __init__(self, model: QwenText):
+    def __init__(self, model: QwenText, *, tokenizer_vocab_size: int | None = None):
         self.model = model
-        self._requests: dict[int, tuple[int, tuple[LayerState, ...]]] = {}
+        self._vocab_size = model.lm_head.out_features if tokenizer_vocab_size is None else tokenizer_vocab_size
+        if not 1 <= self._vocab_size <= model.lm_head.out_features:
+            raise ValueError("tokenizer vocabulary must fit the model output head")
+        self._requests: dict[int, tuple[int, tuple[LayerState, ...], torch.Generator | None]] = {}
 
     @torch.inference_mode()
     def execute(self, batch: tuple[BatchItem, ...]) -> dict[int, int]:
         results = {}
         updates = {}
         for item in batch:
-            position, states = self._requests.get(item.request_id, (0, ()))
+            position, states, rng = self._requests.get(item.request_id, (0, (), None))
             if position != item.position:
                 raise ValueError(f"cache position mismatch for request {item.request_id}")
             hidden, states = self.model(torch.tensor(item.token_ids), position, states)
             if item.sample:
-                results[item.request_id] = int(self.model.lm_head(hidden[-1]).argmax())
-            updates[item.request_id] = position + len(item.token_ids), states
+                params = item.sampling_params
+                if not params.greedy:
+                    # Commit RNG progress with cache progress only after the batch succeeds.
+                    if rng is None:
+                        rng = torch.Generator(device="cpu")
+                        if params.seed is None:
+                            rng.seed()
+                        else:
+                            rng.manual_seed(params.seed)
+                    else:
+                        rng = rng.clone_state()
+                logits = self.model.lm_head(hidden[-1])
+                results[item.request_id] = Sampler.sample(logits[:self._vocab_size], params, generator=rng)
+            updates[item.request_id] = position + len(item.token_ids), states, rng
         self._requests.update(updates)
         return results
 

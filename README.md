@@ -17,7 +17,7 @@ MyVLLM 是面向 **Qwen3.8-27B 纯文本生成**的推理引擎，目前处于�
 - [x] **文本模型与权重加载** — 从官方 checkpoint 加载文本主干，用同一组输入 token 对照 Transformers 的 prefill logits，记录数值误差。[27B 实测](docs/cpu-model.md#实测记录)
 - [x] **增量 decode** — 同一序列逐 token 解码与整段重算对齐，覆盖gated attention 和 GDN 的 conv state、recurrent state更新。[分块与整段对齐测试](tests/test_cpu_model.py)
 - [ ] **Qwen3.6-35B-A3B 纯文本推理** — 加载官方 BF16 checkpoint 的文本主干，支持hybrid attention、top-8 routing 和 shared expert。用固定权重和相同输入 token 对照 Transformers 的 prefill 与逐 token decode logits，记录数值误差。[模型配置](https://huggingface.co/Qwen/Qwen3.6-35B-A3B/blob/main/config.json)
-- [ ] **离线生成与采样** — 支持文本和 token ID 输入；验证 greedy、temperature、top-k、top-p，以及 EOS 和最大输出长度。
+- [x] **离线生成与采样** — 支持文本和 token ID 输入；验证 greedy、temperature、top-k、top-p，以及 EOS 和最大输出长度。[Sampler 原理与复现](docs/sampling.md)
 
 ### 缓存
 

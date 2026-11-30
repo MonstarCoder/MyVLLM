@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from itertools import count
 from typing import Protocol
 
+from .sampling_params import SamplingParams
 from .scheduler import BatchItem, Request, plan_batch
 
 
@@ -32,13 +33,16 @@ class Engine:
         self._requests: dict[int, Request] = {}
         self._ids = count()
 
-    def add_request(self, prompt: Sequence[int], *, max_new_tokens: int) -> int:
+    def add_request(self, prompt: Sequence[int], *, max_new_tokens: int,
+                    sampling_params: SamplingParams = SamplingParams()) -> int:
         """Admit a tokenized prompt and return its engine-local ID."""
         tokens = tuple(prompt)
         if not tokens or max_new_tokens < 1:
             raise ValueError("prompt must contain tokens and max_new_tokens must be positive")
         request_id = next(self._ids)
-        self._requests[request_id] = Request(request_id, tokens, max_new_tokens)
+        self._requests[request_id] = Request(
+            request_id, tokens, max_new_tokens, sampling_params=sampling_params
+        )
         return request_id
 
     @property
