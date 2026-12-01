@@ -6,8 +6,8 @@ from pathlib import Path
 
 import torch
 
-from myvllm.gdn_pool import GDNStatePool
-from myvllm.runner import load_text_model
+from myvllm.cache.gdn_pool import GDNStatePool
+from myvllm.models.loader import load_text_model
 
 
 @torch.inference_mode()

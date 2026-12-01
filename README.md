@@ -6,7 +6,14 @@ MyVLLM 是面向 **Qwen3.8-27B 纯文本生成**的推理引擎，以 GPU 为主
 
 ## 开发入口
 
-首次阅读可从[模型加载到文本生成的完整调用链](docs/architecture.md#从-cli-启动到生成文本)开始，再从[文档目录](docs/README.md)进入各模块。运行 `python -m unittest discover -s tests -v` 验证请求调度。关键改动的文档要求见[开发约定](AGENTS.md)。
+首次阅读可从[模型加载到文本生成的完整调用链](docs/engine/architecture.md#从-cli-启动到生成文本)开始，再从[文档目录](docs/README.md)进入各模块。运行 `python -m unittest discover -s tests -v` 验证请求调度。关键改动的文档要求见[开发约定](AGENTS.md)。
+
+| 从哪里开始 | 目录与职责 |
+|---|---|
+| 跟踪一次生成 | [生成入口](myvllm/generate.py) → [请求与调度](myvllm/engine/) → [模型执行](myvllm/runner.py) |
+| 阅读推理实现 | [模型与权重](myvllm/models/) · [KV 与 GDN 缓存](myvllm/cache/) · [采样](myvllm/sampling/) |
+| 验证结果 | [单元测试](tests/unit/) · [模型集成测试](tests/integration/) · [与 Transformers 对照](scripts/compare_cpu_logits.py) |
+| 测量性能 | [KV 与 GDN 基准](benchmarks/) |
 
 ## 功能清单
 
@@ -14,15 +21,15 @@ MyVLLM 是面向 **Qwen3.8-27B 纯文本生成**的推理引擎，以 GPU 为主
 
 ### 模型与生成
 
-- [x] **文本模型与权重加载** — 从官方 checkpoint 加载文本主干，用同一组输入 token 对照 Transformers 的 prefill logits，记录数值误差。[27B 实测](docs/cpu-model.md#实测记录)
-- [x] **增量 decode** — 同一序列逐 token 解码与整段重算对齐，覆盖gated attention 和 GDN 的 conv state、recurrent state更新。[分块与整段对齐测试](tests/test_cpu_model.py)
+- [x] **文本模型与权重加载** — 从官方 checkpoint 加载文本主干，用同一组输入 token 对照 Transformers 的 prefill logits，记录数值误差。[27B 实测](docs/models/cpu-model.md#实测记录)
+- [x] **增量 decode** — 同一序列逐 token 解码与整段重算对齐，覆盖gated attention 和 GDN 的 conv state、recurrent state更新。[分块与整段对齐测试](tests/integration/test_generation.py)
 - [ ] **Qwen3.6-35B-A3B 纯文本推理** — 加载官方 BF16 checkpoint 的文本主干，支持hybrid attention、top-8 routing 和 shared expert。用固定权重和相同输入 token 对照 Transformers 的 prefill 与逐 token decode logits，记录数值误差。[模型配置](https://huggingface.co/Qwen/Qwen3.6-35B-A3B/blob/main/config.json)
-- [x] **离线生成与采样** — 支持文本和 token ID 输入；验证 greedy、temperature、top-k、top-p，以及 EOS 和最大输出长度。[Sampler 原理与复现](docs/sampling.md)
+- [x] **离线生成与采样** — 支持文本和 token ID 输入；验证 greedy、temperature、top-k、top-p，以及 EOS 和最大输出长度。[Sampler 原理与复现](docs/engine/sampling.md)
 
 ### 缓存
 
-- [x] **Paged KV Cache** — 默认使用固定 block pool，按请求的 block table 定位 K/V。离线生成自动估算块数，`--kv-blocks` 可覆盖容量。在 block 边界及其前后各一个 token 的位置，对照 contiguous KV cache 验证输出。[块分配、模型读写与 logits 验证](docs/block-pool.md)
-- [x] **GDN State Pool** — 两个请求交错解码时分别与独立运行对齐；结束或取消后，复用槽位的新请求与从空状态启动的结果一致。[槽位生命周期与数值验证](docs/gdn-state-pool.md)
+- [x] **Paged KV Cache** — 默认使用固定 block pool，按请求的 block table 定位 K/V。离线生成自动估算块数，`--kv-blocks` 可覆盖容量。在 block 边界及其前后各一个 token 的位置，对照 contiguous KV cache 验证输出。[块分配、模型读写与 logits 验证](docs/cache/block-pool.md)
+- [x] **GDN State Pool** — 两个请求交错解码时分别与独立运行对齐；结束或取消后，复用槽位的新请求与从空状态启动的结果一致。[槽位生命周期与数值验证](docs/cache/gdn-state-pool.md)
 - [ ] **Prefix Caching** — 对混合模型按 block hash 查找共享前缀，从 KV 和 GDN 快照都有效的位置恢复。验证共享前缀后分叉、部分命中和淘汰，记录实际省去的 prefill token 数。
 
 ### 调度与执行

@@ -6,7 +6,7 @@ from pathlib import Path
 import torch
 from transformers import AutoTokenizer, Qwen3_5ForConditionalGeneration
 
-from myvllm.cpu_runner import load_text_model
+from myvllm.models.loader import load_text_model
 
 
 @torch.inference_mode()

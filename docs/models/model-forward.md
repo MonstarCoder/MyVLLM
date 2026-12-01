@@ -1,6 +1,6 @@
 # 从 DecoderLayer 到下一轮的缓存
 
-用同一个两层模型跟踪三个 token。先把 ID `[7, 13]` 作为 prefill 送入模型，再固定 ID `5` 为 decode 输入。这样可以直接将分块结果与一次送入 `[7, 13, 5]` 的结果比较。示例沿用测试的小尺寸配置，第一层为 Gated DeltaNet（GDN），第二层为 full attention。真实 checkpoint 从 `text_config.layer_types` 逐层选择对应计算。每次 forward 处理一条无 padding 序列的连续片段。[模型结构](../myvllm/qwen_text.py) · [测试配置](../tests/test_cpu_model.py)
+用同一个两层模型跟踪三个 token。先把 ID `[7, 13]` 作为 prefill 送入模型，再固定 ID `5` 为 decode 输入。这样可以直接将分块结果与一次送入 `[7, 13, 5]` 的结果比较。示例沿用测试的小尺寸配置，第一层为 Gated DeltaNet（GDN），第二层为 full attention。真实 checkpoint 从 `text_config.layer_types` 逐层选择对应计算。每次 forward 处理一条无 padding 序列的连续片段。[模型结构](../../myvllm/models/qwen_text.py) · [测试配置](../../tests/integration/tiny_model.py)
 
 ## 一层 DecoderLayer 怎样改变 hidden states
 
@@ -23,11 +23,11 @@ flowchart TD
 
 1. RMSNorm 在每个 token 的最后一维计算均方，用 `x / sqrt(mean(x²) + eps)` 控制输入尺度。本模型的普通 RMSNorm 在 FP32 中做归一化并乘以 `1 + weight`，再转回输入 dtype。attention 或 GDN 读入归一化后的向量，返回当前位置的更新量和该层的新状态。
 2. 第一次 residual 将更新量加回原来的 x，得到 y。令 `u = post_attention_layernorm(y)`，把 u 送入 MLP。MLP 的两条投影都将 32 维映射到 48 维，计算 `SiLU(gate_proj(u)) * up_proj(u)`，再用 down projection 映回 32 维，加回 y。两次加法都保留了一条让已有表示直接流向下一层的路径。
-3. 各层依次传递 hidden states。模型按层号另外收集新状态，下一轮把 `states[i]` 交还第 i 层。最后一层经过 final RMSNorm，得到 `[T, 32]`。需要生成时，执行后端只对末位置计算 `lm_head(hidden[-1])`，在本例中得到 96 个词表分数。这样中间 prefill chunk 可以跳过输出投影，数值测试也可以对所有位置投影并检查。[模型 forward 与 MLP](../myvllm/qwen_text.py) · [输出投影调用位置](../myvllm/runner.py)
+3. 各层依次传递 hidden states。模型按层号另外收集新状态，下一轮把 `states[i]` 交还第 i 层。最后一层经过 final RMSNorm，得到 `[T, 32]`。需要生成时，执行后端只对末位置计算 `lm_head(hidden[-1])`，在本例中得到 96 个词表分数。这样中间 prefill chunk 可以跳过输出投影，数值测试也可以对所有位置投影并检查。[模型 forward 与 MLP](../../myvllm/models/qwen_text.py) · [输出投影调用位置](../../myvllm/runner.py)
 
 ## Full attention 怎样写入并读取 KV cache
 
-本例有 4 个 query heads、2 个 KV heads，每个 head 为 16 维。Grouped Query Attention（GQA）让 Q head 0、1 共用 KV head 0，Q head 2、3 共用 KV head 1。这直接决定 cache 的容量。本页直接调用模型的 contiguous 对照路径，便于观察 scores、每头的形状及跨轮状态。默认生成使用 Paged KV Cache，物理布局见[分页读写](block-pool.md#一次-forward-怎样读写物理块)。
+本例有 4 个 query heads、2 个 KV heads，每个 head 为 16 维。Grouped Query Attention（GQA）让 Q head 0、1 共用 KV head 0，Q head 2、3 共用 KV head 1。这直接决定 cache 的容量。本页直接调用模型的 contiguous 对照路径，便于观察 scores、每头的形状及跨轮状态。默认生成使用 Paged KV Cache，物理布局见[分页读写](../cache/block-pool.md#一次-forward-怎样读写物理块)。
 
 | 关键张量 | prefill，位置 0、1 | decode，位置 2 | 这一步做了什么 |
 |---|---|---|---|
@@ -39,7 +39,7 @@ flowchart TD
 
 **位置和可见范围。** 本配置的 partial rotary factor 为 0.5，每个 head 的前 8 维按绝对位置旋转，后 8 维原样保留。prefill 时，位置 0 只能看键 0，位置 1 可以看键 0、1。decode 的 query 虽然是本轮第 0 行，绝对位置却是 2，因此可以看到键 0、1、2。若用本轮行号构造 causal mask，它就只会看到键 0。
 
-**真正留到下一轮的内容。** decode 时先把当前位置旋转好的 K 和投影后的 V 追加到各自的历史张量，再为本轮计算调用 `repeat_interleave`。返回的 `AttentionState(k, v)` 使用扩展前的两个 KV heads。若把扩展到 4 头的张量存回去，本例缓存元素数会翻倍，下一轮追加 2 头的新 K/V 时也会出现形状冲突。分页存储保留相同的值、逻辑位置和可见范围。[分页读写](block-pool.md#一次-forward-怎样读写物理块) · [GatedAttention 实现](../myvllm/qwen_text.py)
+**真正留到下一轮的内容。** decode 时先把当前位置旋转好的 K 和投影后的 V 追加到各自的历史张量，再为本轮计算调用 `repeat_interleave`。返回的 `AttentionState(k, v)` 使用扩展前的两个 KV heads。若把扩展到 4 头的张量存回去，本例缓存元素数会翻倍，下一轮追加 2 头的新 K/V 时也会出现形状冲突。分页存储保留相同的值、逻辑位置和可见范围。[分页读写](../cache/block-pool.md#一次-forward-怎样读写物理块) · [GatedAttention 实现](../../myvllm/models/qwen_text.py)
 
 ### 27B 模型每个 token 的 KV 占多少空间？
 
@@ -67,9 +67,9 @@ print(layers, bytes_per_token, 4096 * bytes_per_token // 2**20)
 PYKV
 ```
 
-预期输出为 `16 65536 256`。**容量增加和复制量是两笔账。** 从 4,096 到 4,097 个已处理 token，持久 KV 只增加 64 KiB。contiguous 对照路径每层分别用 `torch.cat` 为 K 和 V 建立新张量：旧 KV 的 256 MiB 需要读出并写入新张量，新 token 的 64 KiB 也写入其中。按源和目的分别计数，单是迁移这 256 MiB 历史数据就涉及 256 MiB 逻辑读取和 256 MiB 逻辑写入，合计 512 MiB。追加完成后，新张量合计承载 256 MiB + 64 KiB。这些数值按张量形状计算，实际设备带宽和峰值内存需要单独测量。[追加 K/V 的实现](../myvllm/qwen_text.py)
+预期输出为 `16 65536 256`。**容量增加和复制量是两笔账。** 从 4,096 到 4,097 个已处理 token，持久 KV 只增加 64 KiB。contiguous 对照路径每层分别用 `torch.cat` 为 K 和 V 建立新张量：旧 KV 的 256 MiB 需要读出并写入新张量，新 token 的 64 KiB 也写入其中。按源和目的分别计数，单是迁移这 256 MiB 历史数据就涉及 256 MiB 逻辑读取和 256 MiB 逻辑写入，合计 512 MiB。追加完成后，新张量合计承载 256 MiB + 64 KiB。这些数值按张量形状计算，实际设备带宽和峰值内存需要单独测量。[追加 K/V 的实现](../../myvllm/models/qwen_text.py)
 
-连续逐 token decode 时，若起始长度为 L，再处理 N 个 token，第 j 步（从 0 起）要搬移 L+j 个历史位置，累计为 `64 KiB × (N × L + N × (N − 1) / 2)`。这解释了为什么适合用固定大小的块：新 K/V 写入空闲槽位，旧块保持原位。attention 计算仍需读取可见的历史 K/V，分页消除的是为了扩展存储而发生的整段复制。[分页寻址示例](architecture.md#接入模型和缓存的位置)
+连续逐 token decode 时，若起始长度为 L，再处理 N 个 token，第 j 步（从 0 起）要搬移 L+j 个历史位置，累计为 `64 KiB × (N × L + N × (N − 1) / 2)`。这解释了为什么适合用固定大小的块：新 K/V 写入空闲槽位，旧块保持原位。attention 计算仍需读取可见的历史 K/V，分页消除的是为了扩展存储而发生的整段复制。[分页寻址示例](../engine/architecture.md#接入模型和缓存的位置)
 
 ## GatedDeltaNet 怎样跨过 chunk 边界
 
@@ -92,11 +92,11 @@ GDN 先从 hidden states 投影出 Q/K/V 的原始通道。小配置有 2 个 ke
 | 写回 | S_new = S′ + k × correctionᵀ | 1 + 1 × 2 = 3 |
 | 读取 | output = S_newᵀ q | 3 |
 
-decay 控制旧信息保留多少，beta 控制当前 value 与预测值的差距要写入多少。循环读出的是**已写入当前 token** 的状态，随后还有按 head 的归一化、SiLU gate 和输出投影。若在 chunk 边界清空 memory，例子里从 S=0 开始，读出的值就会变成 2.5。若只清空 history，新块第一个 token 的卷积就可能改变，继而改变 q、k、v。两类遗漏的状态形状仍然可以完全合法，要用数值比较发现。[GatedDeltaNet 与 DeltaNorm](../myvllm/qwen_text.py)
+decay 控制旧信息保留多少，beta 控制当前 value 与预测值的差距要写入多少。循环读出的是**已写入当前 token** 的状态，随后还有按 head 的归一化、SiLU gate 和输出投影。若在 chunk 边界清空 memory，例子里从 S=0 开始，读出的值就会变成 2.5。若只清空 history，新块第一个 token 的卷积就可能改变，继而改变 q、k、v。两类遗漏的状态形状仍然可以完全合法，要用数值比较发现。[GatedDeltaNet 与 DeltaNorm](../../myvllm/models/qwen_text.py)
 
 ## BF16 和 FP32 怎样贯穿一次 forward
 
-以本页固定 revision 的 BF16 文本权重为例。加载器保留 checkpoint 参数的 dtype。BF16 每个元素占 2 字节，适合保存大规模权重和随序列增长的 KV。FP32 每个元素占 4 字节，有更多有效位，代码在归一化、概率计算和反复累积的状态更新中显式采用它。下表追踪的是 PyTorch 张量的输入、输出和保存类型；矩阵乘法 kernel 的内部累加精度取决于后端。[参数加载](../myvllm/runner.py) · [模型算子](../myvllm/qwen_text.py)
+以本页固定 revision 的 BF16 文本权重为例。加载器保留 checkpoint 参数的 dtype。BF16 每个元素占 2 字节，适合保存大规模权重和随序列增长的 KV。FP32 每个元素占 4 字节，有更多有效位，代码在归一化、概率计算和反复累积的状态更新中显式采用它。下表追踪的是 PyTorch 张量的输入、输出和保存类型；矩阵乘法 kernel 的内部累加精度取决于后端。[参数加载](../../myvllm/models/loader.py) · [模型算子](../../myvllm/models/qwen_text.py)
 
 | 路径 | dtype 怎样变化 | 结果用在哪里 |
 |---|---|---|
@@ -104,7 +104,7 @@ decay 控制旧信息保留多少，beta 控制当前 value 与预测值的差�
 | full attention | Q/K 按 head 归一化。RoPE 的角度在 FP32 中计算，sin/cos 转回 Q/K 的 dtype。K/V 和 attention scores 为 BF16，mask 后的 softmax 显式输出 FP32 权重，再转回 V 的 dtype 做加权求和。 | 跨轮保存 BF16 K/V。softmax 权重只用于当前 forward。 |
 | GDN 卷积与递推 | 原始投影和 conv history 为 BF16。卷积后 q/k 转 FP32 做 L2 归一化，v 也转 FP32。decay 在 FP32 中计算，beta 由投影结果先做 sigmoid 再转 FP32。衰减、预测和修正都在 FP32 memory 上执行。 | 跨轮同时保存 BF16 history 与 FP32 memory。保留更多有效位可以减少多次状态更新中的舍入误差。 |
 | GDN 输出与 lm_head | 每步从 memory 读出的结果堆叠后转回 hidden dtype。DeltaNorm 内部用 FP32 归一化，转回后乘权重，再与 FP32 的 SiLU gate 相乘并转回 BF16。经输出投影、后续层及 final RMSNorm，末位置通过 lm_head 得到 BF16 logits。 | 对读出结果的转换保留了供下一轮使用的 FP32 memory。logits 交给 Sampler。 |
-| Sampler | greedy 直接对 logits 取 argmax。随机路径通常在 FP32 中缩放分数，在极端 temperature 或输入为 FP64 时用 FP64 做缩放，随后以 FP32 做 softmax、累计概率和抽样权重计算。 | 返回一个整数 token ID。需要可复现的后续随机抽样时，由执行后端保存该请求的 RNG 状态。[采样实现](../myvllm/sampler.py) |
+| Sampler | greedy 直接对 logits 取 argmax。随机路径通常在 FP32 中缩放分数，在极端 temperature 或输入为 FP64 时用 FP64 做缩放，随后以 FP32 做 softmax、累计概率和抽样权重计算。 | 返回一个整数 token ID。需要可复现的后续随机抽样时，由执行后端保存该请求的 RNG 状态。[采样实现](../../myvllm/sampling/sampler.py) |
 
 ## 复现两次 forward
 
@@ -113,7 +113,7 @@ decay 控制旧信息保留多少，beta 控制当前 value 与预测值的差�
 ```python
 import torch
 from transformers import Qwen3_5TextConfig
-from myvllm.qwen_text import QwenText
+from myvllm.models.qwen_text import QwenText
 
 torch.manual_seed(7)
 cfg = Qwen3_5TextConfig(

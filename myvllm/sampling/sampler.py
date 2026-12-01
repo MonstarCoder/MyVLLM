@@ -1,7 +1,7 @@
 """Single-row categorical sampling from vocabulary logits."""
 import torch
 
-from .sampling_params import SamplingParams
+from myvllm.sampling.params import SamplingParams
 
 
 class Sampler:

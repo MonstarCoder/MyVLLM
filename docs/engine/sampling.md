@@ -4,7 +4,7 @@
 
 假设 prompt 是「我想喝一杯」，教学用的小词表只有「茶」「咖啡」「水」三个 token。模型处理完 prompt 后，`lm_head(hidden[-1])` 输出形状为 `[vocab_size]` 的一行 logits。每个位置给出一个候选的分数。而下一轮 decode 需要一个具体的 token ID，才能查 embedding、接着计算。如果这轮选了「茶」，下一轮模型看到的上下文就是「我想喝一杯茶」。所以即使两次生成只在第一步选了不同的 token，后续每一步的分布也可能不同。
 
-Sampler 在这两个步骤之间执行请求指定的选择策略。greedy 请求总取最高分；随机请求可以在模型认为合理的几个续写中按概率选一个。把策略放在独立模块，同一批请求就能复用模型权重、分别设置参数。要验证过滤是否正确，也只需给 Sampler 一行已知 logits。Engine 收到选中的 ID 后，再判断 EOS 和输出长度。下表中的数值是教学示例。[执行接口](../myvllm/engine.py) · [采样实现](../myvllm/sampler.py)
+Sampler 在这两个步骤之间执行请求指定的选择策略。greedy 请求总取最高分；随机请求可以在模型认为合理的几个续写中按概率选一个。把策略放在独立模块，同一批请求就能复用模型权重、分别设置参数。要验证过滤是否正确，也只需给 Sampler 一行已知 logits。Engine 收到选中的 ID 后，再判断 EOS 和输出长度。下表中的数值是教学示例。[执行接口](../../myvllm/engine/core.py) · [采样实现](../../myvllm/sampling/sampler.py)
 
 ## 用同一组 logits 看三个参数
 
@@ -39,7 +39,7 @@ top-p 也称 nucleus sampling。从概率最高的候选开始依次累加，第
 
 仍以「茶」「咖啡」「水」的最终概率 60%、30%、10% 为例。可以把一次随机抽样理解为在 `[0, 1)` 内均匀取一个数：茶占 `[0, 0.6)`，咖啡占 `[0.6, 0.9)`，水占 `[0.9, 1)`。若取到 0.73，这轮就选「咖啡」。每个数恰好落入一个区间，落入每段的概率等于这段的长度。
 
-MyVLLM 的随机路径在 `Sampler.sample()` 内调用 `torch.multinomial(weights, 1, generator=generator)`。第二个参数指定只抽一个索引，Sampler 将它映射回 token ID 并直接返回。调用方拿这个 ID 继续 decode。每条序列整段最多输出几个 token，由请求的 `max_new_tokens` 控制。[Sampler 实现](../myvllm/sampler.py) · [请求结束条件](../myvllm/engine.py)
+MyVLLM 的随机路径在 `Sampler.sample()` 内调用 `torch.multinomial(weights, 1, generator=generator)`。第二个参数指定只抽一个索引，Sampler 将它映射回 token ID 并直接返回。调用方拿这个 ID 继续 decode。每条序列整段最多输出几个 token，由请求的 `max_new_tokens` 控制。[Sampler 实现](../../myvllm/sampling/sampler.py) · [请求结束条件](../../myvllm/engine/core.py)
 
 ## 如何调用
 
@@ -74,12 +74,12 @@ while engine.has_requests:
 
 ## 一行 logits 如何变成 token ID
 
-Qwen3.8-27B 的 lm_head 输出 248320 项，tokenizer 定义的连续 ID 为 0 到 248076。CLI 初始化执行后端时传入包含 added tokens 的 `len(tokenizer)`。采样前，后端只把前 248077 项交给 Sampler，EOS 等有效 special token 仍在候选范围内。这样每个候选 ID 都有对应的 tokenizer 词条，完整 logits 也可用于数值对照。[文本生成入口](../myvllm/generate.py)
+Qwen3.8-27B 的 lm_head 输出 248320 项，tokenizer 定义的连续 ID 为 0 到 248076。CLI 初始化执行后端时传入包含 added tokens 的 `len(tokenizer)`。采样前，后端只把前 248077 项交给 Sampler，EOS 等有效 special token 仍在候选范围内。这样每个候选 ID 都有对应的 tokenizer 词条，完整 logits 也可用于数值对照。[文本生成入口](../../myvllm/generate.py)
 
 1. 输入是一维浮点 Tensor，索引就是 token ID。负无穷表示屏蔽候选，至少需要一个有限分数；含 NaN、正无穷或全被屏蔽的行会报错。greedy 直接取 argmax，同分时选最小的 ID。
 2. 启用过滤时，按原始分数稳定降序排序，top-k 保留前 k 项。同分时保持 token ID 的原顺序。对原始分数排序能避免极高 temperature 把不同分数舍入到同一个值，改变候选集合。
 3. 随机路径使用 (logit − max) / temperature。减去共同常数保留 softmax 分布。先减再除能保留两个较大近邻分数的差值。若两个有限极值相减溢出，且 temperature 大于 1，则只对这些项先分别缩小两个数再相减。temperature 越低，分布越集中。在保留的候选上计算 softmax，top-p 因此使用 top-k 之后重新归一化的概率。
-4. 对 top-p，只有**排在当前候选前面**的候选已经达到阈值，才将当前权重置零。torch.multinomial 按剩余权重抽取一个索引；经过排序时还要通过索引表映射回原始 token ID。[实现](../myvllm/sampler.py) · [参数校验](../myvllm/sampling_params.py)
+4. 对 top-p，只有**排在当前候选前面**的候选已经达到阈值，才将当前权重置零。torch.multinomial 按剩余权重抽取一个索引；经过排序时还要通过索引表映射回原始 token ID。[实现](../../myvllm/sampling/sampler.py) · [参数校验](../../myvllm/sampling/params.py)
 
 当前实现是单行 logits 的正确性基线。greedy 只需扫描词表一次。启用 top-p 或有效的 top-k 时采用完整的稳定排序，便于检查累计概率和同分边界，排序成本随词表大小 V 约为 O(V log V)。
 
@@ -115,11 +115,11 @@ print(torch.bincount(ids, minlength=3) / ids.numel())
 
 ### 怎样验证未来的 GPU Sampler？
 
-MyVLLM 当前的单行 Sampler 提供正确性基线。验证 GPU 批量实现时，可先将相同的固定 logits 分别送入两条路径。greedy 逐行核对 token ID，覆盖最高分并列的情况。随机采样先检查过滤后的候选集合和权重，再从**同一行**反复抽样，确认被屏蔽的 ID 从未出现，其余 ID 的频率接近预期。用固定 logits 可以避免后续上下文随生成结果改变，进而干扰分布对照。不同算法即使用同一个 seed，也可能消耗不同的随机数并产生不同的 token 序列。[MyVLLM 采样测试](../tests/test_sampler.py) · [vLLM 对不同采样路径统计等价性的说明](https://github.com/vllm-project/vllm/blob/v0.10.2/vllm/v1/sample/ops/topk_topp_sampler.py#L204-L220)
+MyVLLM 当前的单行 Sampler 提供正确性基线。验证 GPU 批量实现时，可先将相同的固定 logits 分别送入两条路径。greedy 逐行核对 token ID，覆盖最高分并列的情况。随机采样先检查过滤后的候选集合和权重，再从**同一行**反复抽样，确认被屏蔽的 ID 从未出现，其余 ID 的频率接近预期。用固定 logits 可以避免后续上下文随生成结果改变，进而干扰分布对照。不同算法即使用同一个 seed，也可能消耗不同的随机数并产生不同的 token 序列。[MyVLLM 采样测试](../../tests/unit/test_sampler.py) · [vLLM 对不同采样路径统计等价性的说明](https://github.com/vllm-project/vllm/blob/v0.10.2/vllm/v1/sample/ops/topk_topp_sampler.py#L204-L220)
 
 ## RNG 和请求状态怎样配合
 
-SamplingParams 随 Request 进入调度器，再随 BatchItem 传给 runner。中间 prefill chunk 的 sample 标记为假，跳过 lm_head 和采样；结束 prefill 或执行 decode 时才需要选 token。参考实现为每个随机请求在第一次抽样时初始化一个 `torch.Generator`。直接调用 Sampler.sample 时，带 seed 的随机策略需要显式传入已经初始化的 generator，连续抽样复用同一个实例。后续 step 使用该请求已提交的 RNG 状态副本，整批执行成功后与 KV/GDN 状态一起提交；请求结束时一并释放。这样同批另一个请求执行失败，重试不会悄悄跳过一次已提交请求的随机数。未指定 seed 且首次抽样就失败时，重试会重新初始化 RNG。[执行后端](../myvllm/runner.py) · [调度器](../myvllm/scheduler.py)
+SamplingParams 随 Request 进入调度器，再随 BatchItem 传给 runner。中间 prefill chunk 的 sample 标记为假，跳过 lm_head 和采样；结束 prefill 或执行 decode 时才需要选 token。参考实现为每个随机请求在第一次抽样时初始化一个 `torch.Generator`。直接调用 Sampler.sample 时，带 seed 的随机策略需要显式传入已经初始化的 generator，连续抽样复用同一个实例。后续 step 使用该请求已提交的 RNG 状态副本，整批执行成功后与 KV/GDN 状态一起提交；请求结束时一并释放。这样同批另一个请求执行失败，重试不会悄悄跳过一次已提交请求的随机数。未指定 seed 且首次抽样就失败时，重试会重新初始化 RNG。[执行后端](../../myvllm/runner.py) · [调度器](../../myvllm/engine/scheduler.py)
 
 固定 seed 可以重放相同 logits、实现和运行环境下的抽样序列。改变模型精度、后端或 PyTorch 版本时，logits 或随机算法可能变化。EOS 由 Engine 在选出 token 后检查；EOS 也计入输出 token 数。
 
@@ -131,6 +131,6 @@ SamplingParams 随 Request 进入调度器，再随 BatchItem 传给 runner。�
 python -m unittest discover -s tests -v
 ```
 
-[Sampler 单元测试](../tests/test_sampler.py) 直接检查传入 multinomial 的权重及索引映射，覆盖刚好达到 top-p 阈值、同分和屏蔽候选等边界。[CPU 集成测试](../tests/test_cpu_model.py) 用真实的小尺寸模型交错执行不同策略，并在抽样后注入同批失败，以单独运行的 seeded 序列核对重试结果。[请求测试](../tests/test_engine.py) 检查 EOS 和长度上限触发的结束事件。
+[Sampler 单元测试](../../tests/unit/test_sampler.py) 直接检查传入 multinomial 的权重及索引映射，覆盖刚好达到 top-p 阈值、同分和屏蔽候选等边界。[CPU 集成测试](../../tests/integration/test_generation.py) 用真实的小尺寸模型交错执行不同策略，并在抽样后注入同批失败，以单独运行的 seeded 序列核对重试结果。[请求测试](../../tests/unit/test_engine.py) 检查 EOS 和长度上限触发的结束事件。
 
-在 [Qwen3.8-27B 实测配置](cpu-model.md#实测记录) 上运行本页的 CLI 命令，seed 7 输出 ` Paris.`（含前导空格）。同一 prompt 的 greedy 输出也是 ` Paris.`。过滤是否正确可以通过上面的候选概率测试单独验证。
+在 [Qwen3.8-27B 实测配置](../models/cpu-model.md#实测记录) 上运行本页的 CLI 命令，seed 7 输出 ` Paris.`（含前导空格）。同一 prompt 的 greedy 输出也是 ` Paris.`。过滤是否正确可以通过上面的候选概率测试单独验证。

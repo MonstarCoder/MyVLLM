@@ -1,44 +1,13 @@
-"""Load text weights and execute requests on their PyTorch device."""
+"""Execute requests on the PyTorch device holding the model weights."""
 from contextlib import ExitStack
-from pathlib import Path
 
 import torch
-from safetensors import safe_open
-from transformers import AutoConfig
 
-from .gdn_pool import GDNStatePool
-from .paged_kv import PagedKVCache, cache_block_count
-from .qwen_text import LayerState, QwenText
-from .sampler import Sampler
-from .scheduler import BatchItem
-
-
-def load_text_model(directory: Path, *, device: str | torch.device = "cpu") -> QwenText:
-    config = AutoConfig.from_pretrained(directory, local_files_only=True)
-    cfg = config.get_text_config()
-    with torch.device("meta"):
-        model = QwenText(cfg)
-    expected = dict(model.named_parameters())
-    loaded = {}
-    for shard in sorted(directory.glob("*.safetensors")):
-        with safe_open(shard, framework="pt", device="cpu") as file:
-            for name in file.keys():
-                if name.startswith("model.language_model."):
-                    key = name.removeprefix("model.language_model.")
-                elif name == "lm_head.weight":
-                    key = name
-                else:
-                    continue
-                if key not in expected or key in loaded:
-                    raise ValueError(f"unexpected or duplicate text weight: {name}")
-                tensor = file.get_tensor(name)
-                if tensor.shape != expected[key].shape or tensor.dtype not in (torch.bfloat16, torch.float32):
-                    raise ValueError(f"invalid shape or dtype for {name}")
-                loaded[key] = tensor.to(device)
-    if cfg.tie_word_embeddings and "lm_head.weight" not in loaded:
-        loaded["lm_head.weight"] = loaded["embed_tokens.weight"]
-    model.load_state_dict(loaded, strict=True, assign=True)
-    return model.eval().requires_grad_(False)
+from myvllm.cache.gdn_pool import GDNStatePool
+from myvllm.cache.paged_kv import PagedKVCache, cache_block_count
+from myvllm.models.qwen_text import LayerState, QwenText
+from myvllm.sampling.sampler import Sampler
+from myvllm.engine.scheduler import BatchItem
 
 
 class TorchRunner:

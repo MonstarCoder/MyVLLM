@@ -5,8 +5,8 @@ from dataclasses import dataclass
 from itertools import count
 from typing import Protocol
 
-from .sampling_params import SamplingParams
-from .scheduler import BatchItem, Request, plan_batch
+from myvllm.sampling.params import SamplingParams
+from myvllm.engine.scheduler import BatchItem, Request, plan_batch
 
 
 class ModelRunner(Protocol):

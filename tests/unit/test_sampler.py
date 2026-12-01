@@ -19,7 +19,7 @@ class SamplingParamsTest(unittest.TestCase):
 class SamplerTest(unittest.TestCase):
     def test_greedy_and_top_k_one_do_not_draw(self):
         import torch
-        from myvllm.sampler import Sampler
+        from myvllm.sampling.sampler import Sampler
         logits = torch.tensor([-3, 4, 4], dtype=torch.bfloat16)
         with patch("torch.multinomial", side_effect=AssertionError("unexpected draw")):
             for params in (SamplingParams(), SamplingParams(temperature=2, top_k=1)):
@@ -27,7 +27,7 @@ class SamplerTest(unittest.TestCase):
 
     def test_filtered_distribution_and_token_mapping(self):
         import torch
-        from myvllm.sampler import Sampler
+        from myvllm.sampling.sampler import Sampler
         # IDs sorted by score: 1, 2, 0. Compare normalized draw weights, not random frequencies.
         logits = torch.tensor([0.1, 0.6, 0.3]).log()
         cases = [
@@ -47,7 +47,7 @@ class SamplerTest(unittest.TestCase):
 
     def test_top_p_equal_threshold_ties_and_extreme_temperature(self):
         import torch
-        from myvllm.sampler import Sampler
+        from myvllm.sampling.sampler import Sampler
         logits = torch.tensor([0., -torch.inf, 0., 0., 0.], dtype=torch.bfloat16)
         for temperature in (1., 1e-300, 1e300):
             params = SamplingParams(temperature, top_p=0.5)
@@ -60,7 +60,7 @@ class SamplerTest(unittest.TestCase):
 
     def test_extreme_scaling_preserves_weights_and_top_k_order(self):
         import torch
-        from myvllm.sampler import Sampler
+        from myvllm.sampling.sampler import Sampler
 
         for dtype, limit in ((torch.float32, 3e38), (torch.float64, 1e308)):
             with self.subTest(dtype=dtype), patch("torch.multinomial",
@@ -78,14 +78,14 @@ class SamplerTest(unittest.TestCase):
 
     def test_seed_requires_request_generator(self):
         import torch
-        from myvllm.sampler import Sampler
+        from myvllm.sampling.sampler import Sampler
 
         with self.assertRaisesRegex(ValueError, "generator"):
             Sampler.sample(torch.zeros(2), SamplingParams(temperature=1, seed=7))
 
     def test_invalid_logit_rows(self):
         import torch
-        from myvllm.sampler import Sampler
+        from myvllm.sampling.sampler import Sampler
         for row in ([], [float("-inf")], [0, float("nan")], [float("inf")]):
             with self.subTest(row=row), self.assertRaises(ValueError):
                 Sampler.sample(torch.tensor(row), SamplingParams())

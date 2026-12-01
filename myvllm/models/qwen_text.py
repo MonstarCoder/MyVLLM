@@ -5,8 +5,8 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
-from .gdn_pool import DeltaState, GDNSlot
-from .paged_kv import CPUPageView, CUDAPageView
+from myvllm.cache.gdn_pool import DeltaState, GDNSlot
+from myvllm.cache.paged_kv import CPUPageView, CUDAPageView
 
 
 @dataclass(frozen=True)

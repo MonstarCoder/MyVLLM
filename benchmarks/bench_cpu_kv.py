@@ -3,7 +3,7 @@ import statistics
 import time
 
 import torch
-from myvllm.paged_kv import CPUPageView
+from myvllm.cache.paged_kv import CPUPageView
 
 
 @torch.inference_mode()

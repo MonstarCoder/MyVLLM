@@ -4,7 +4,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import Enum
 
-from .sampling_params import SamplingParams
+from myvllm.sampling.params import SamplingParams
 
 
 class Phase(Enum):

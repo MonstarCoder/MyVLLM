@@ -8,10 +8,10 @@ from typing import TYPE_CHECKING
 import torch
 from torch import Tensor
 
-from .block_pool import BlockPool
+from myvllm.cache.block_pool import BlockPool
 
 if TYPE_CHECKING:
-    from .qwen_text import LayerState, QwenText
+    from myvllm.models.qwen_text import LayerState, QwenText
 
 
 def cache_block_count(model: "QwenText", block_size: int, token_limit: int | None) -> int:

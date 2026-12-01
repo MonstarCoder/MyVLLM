@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import patch
 
-from myvllm.block_pool import BlockPool
+from myvllm.cache.block_pool import BlockPool
 
 
 class BlockPoolTest(unittest.TestCase):
@@ -56,7 +56,7 @@ class BlockPoolTest(unittest.TestCase):
         pool = BlockPool(num_blocks=3, block_size=2)
         pool.append(0, position=0, num_tokens=1)
         for request_id, position in ((0, 1), (1, 0)):
-            with patch("myvllm.block_pool._slot", side_effect=MemoryError("injected")):
+            with patch("myvllm.cache.block_pool._slot", side_effect=MemoryError("injected")):
                 with self.assertRaisesRegex(MemoryError, "injected"):
                     pool.append(request_id, position=position, num_tokens=3)
         self.assertEqual(pool.block_table(0), (0,))

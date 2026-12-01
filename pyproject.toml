@@ -12,5 +12,6 @@ requires-python = ">=3.10"
 [project.optional-dependencies]
 model = ["torch>=2.6", "transformers>=5.8,<6", "safetensors>=0.5"]
 
-[tool.setuptools]
-packages = ["myvllm"]
+[tool.setuptools.packages.find]
+include = ["myvllm", "myvllm.*"]
+namespaces = false

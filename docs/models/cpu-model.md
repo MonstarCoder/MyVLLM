@@ -19,7 +19,7 @@ flowchart TD
 
 先通过 AutoConfig 取 text_config，其中 layer_types 决定每一层使用 GDN 还是 full attention。加载器先在 meta 设备建立模块，以参数名和形状描述模型，此时没有分配随机的 27B 权重。然后逐个打开 safetensors 分片，将 model.language_model 前缀下的参数映射到文本主干，并单独处理 lm_head.weight。视觉参数和 MTP 分支属于此 checkpoint 的其他计算路径。
 
-例如，`model.language_model.layers.0.linear_attn.A_log` 映射到 `layers.0.linear_attn.A_log`。先检查名称、形状及重复键，再以 strict=True、assign=True 绑定张量。这让缺少一层权重直接表现为加载错误，也避免为目标参数额外复制完整模型。[加载器](../myvllm/runner.py) · [模型结构](../myvllm/qwen_text.py)
+例如，`model.language_model.layers.0.linear_attn.A_log` 映射到 `layers.0.linear_attn.A_log`。先检查名称、形状及重复键，再以 strict=True、assign=True 绑定张量。这让缺少一层权重直接表现为加载错误，也避免为目标参数额外复制完整模型。[加载器](../../myvllm/models/loader.py) · [模型结构](../../myvllm/models/qwen_text.py)
 
 ## 两类层要保存什么
 
@@ -29,7 +29,7 @@ GDN 保存两部分。conv state 保存最近 `kernel_size - 1` 个原始投影�
 
 用 Python 装配这个后端时，文本生成使用 `TorchRunner(model, tokenizer_vocab_size=len(tokenizer))`，只处理模型 token ID 时可以省略词表大小，使用完整的输出行。
 
-`TorchRunner` 在一轮内依次执行请求，先收集全部新状态，再更新请求表。GDN 暂存新状态，Paged KV Cache 只写旧前缀之后的槽位。同批较晚的请求报错时，执行后端撤销块预留，较早的请求可以从原位置重试。中间 prefill 块保留状态并跳过输出投影，完整 prompt 的末位置和每次 decode 才投影到词表。得到的 logits 交给 [Sampler](sampling.md)，默认使用 greedy。Engine 判定 EOS 或达到输出上限时调用 release。[请求执行](../myvllm/runner.py) · [请求结束](../myvllm/engine.py)
+`TorchRunner` 在一轮内依次执行请求，先收集全部新状态，再更新请求表。GDN 暂存新状态，Paged KV Cache 只写旧前缀之后的槽位。同批较晚的请求报错时，执行后端撤销块预留，较早的请求可以从原位置重试。中间 prefill 块保留状态并跳过输出投影，完整 prompt 的末位置和每次 decode 才投影到词表。得到的 logits 交给 [Sampler](../engine/sampling.md)，默认使用 greedy。Engine 判定 EOS 或达到输出上限时调用 release。[请求执行](../../myvllm/runner.py) · [请求结束](../../myvllm/engine/core.py)
 
 ## 复现生成与数值验证
 
@@ -45,7 +45,7 @@ python scripts/compare_cpu_logits.py "$MODEL_DIR" --steps 3
 python -m unittest discover -s tests -v
 ```
 
-比对脚本先用 Transformers 的官方类运行，在每一步保存末位置的整词表 logits，再释放模型并加载 MyVLLM。两个后端使用相同的输入 token，即使某一步选出的 token 不同，也可以继续定位误差。脚本给出greedy decode 的结果以及逐词表元素的最大和平均绝对差。缩小配置的自动测试还逐位置比较分块结果与 Transformers 的整段重算，覆盖多 token chunk、连续 decode 和请求状态释放。[比对脚本](../scripts/compare_cpu_logits.py) · [数值测试](../tests/test_cpu_model.py)
+比对脚本先用 Transformers 的官方类运行，在每一步保存末位置的整词表 logits，再释放模型并加载 MyVLLM。两个后端使用相同的输入 token，即使某一步选出的 token 不同，也可以继续定位误差。脚本给出greedy decode 的结果以及逐词表元素的最大和平均绝对差。缩小配置的自动测试还逐位置比较分块结果与 Transformers 的整段重算，覆盖多 token chunk、连续 decode 和请求状态释放。[比对脚本](../../scripts/compare_cpu_logits.py) · [数值测试](../../tests/integration/test_generation.py)
 
 ## 实测记录
 
@@ -57,7 +57,7 @@ python -m unittest discover -s tests -v
 | decode，位置 5 | 13 / 13 | 0.125000 | 0.018039 |
 | decode，位置 6 | 198 / 198 | 0.125000 | 0.017827 |
 
-三个位置的 greedy 选择一致，BF16 logits 存在可测的数值差异。本次记录覆盖单条短 prompt。FP32 小配置用严格容差检验公式及分块一致性；真实 BF16 数据用于追踪整个模型的累计误差。上述逐步对照脚本直接调用模型的 contiguous 路径，按请求串行执行，持续拼接 KV，并对 GDN 逐 token 递推。分页配置共用同一模型，使用物理槽位写入 K/V。[分页读写与对照](block-pool.md#一次-forward-怎样读写物理块)
+三个位置的 greedy 选择一致，BF16 logits 存在可测的数值差异。本次记录覆盖单条短 prompt。FP32 小配置用严格容差检验公式及分块一致性；真实 BF16 数据用于追踪整个模型的累计误差。上述逐步对照脚本直接调用模型的 contiguous 路径，按请求串行执行，持续拼接 KV，并对 GDN 逐 token 递推。分页配置共用同一模型，使用物理槽位写入 K/V。[分页读写与对照](../cache/block-pool.md#一次-forward-怎样读写物理块)
 
 ## 怎样解读两种数值验证
 
@@ -69,4 +69,4 @@ python -m unittest discover -s tests -v
 
 例如表中的第一轮，两边都选中了 ID 11751，但至少有一个词表位置的分数相差 0.125。max_abs 能捕捉单个分数的偏移，mean_abs 描述整行平均偏移。仅凭这两个数无法确定是哪一层产生误差。回放参考模型的 token 很重要：一旦两边各自采样并把不同的 token 喂回去，下一轮的误差就同时包含输入差异。
 
-排查时先找**第一个出现偏差的位置**。如果用小模型整段对齐，而同一输入切块后在第二块开头超出容差，可以从该位置的 RoPE、causal mask 和跨块传入的 KV/GDN 状态查起。一次固定输入的 logits 对照能复现这些问题；端到端生成的文本则额外依赖 Sampler 和终止条件。[小模型断言](../tests/test_cpu_model.py) · [真实权重对照脚本](../scripts/compare_cpu_logits.py) · [分块前向的可运行示例](model-forward.md#复现两次-forward)
+排查时先找**第一个出现偏差的位置**。如果用小模型整段对齐，而同一输入切块后在第二块开头超出容差，可以从该位置的 RoPE、causal mask 和跨块传入的 KV/GDN 状态查起。一次固定输入的 logits 对照能复现这些问题；端到端生成的文本则额外依赖 Sampler 和终止条件。[小模型断言](../../tests/integration/test_generation.py) · [真实权重对照脚本](../../scripts/compare_cpu_logits.py) · [分块前向的可运行示例](model-forward.md#复现两次-forward)
