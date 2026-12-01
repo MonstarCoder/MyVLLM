@@ -119,7 +119,7 @@ MyVLLM 当前的单行 Sampler 提供正确性基线。验证 GPU 批量实现�
 
 ## RNG 和请求状态怎样配合
 
-SamplingParams 随 Request 进入调度器，再随 BatchItem 传给 runner。中间 prefill chunk 的 sample 标记为假，跳过 lm_head 和采样；结束 prefill 或执行 decode 时才需要选 token。参考实现为每个随机请求在第一次抽样时初始化一个 `torch.Generator`。直接调用 Sampler.sample 时，带 seed 的随机策略需要显式传入已经初始化的 generator，连续抽样复用同一个实例。后续 step 使用该请求已提交的 RNG 状态副本，整批执行成功后与 KV/GDN 状态一起提交；请求结束时一并释放。这样同批另一个请求执行失败，重试不会悄悄跳过一次已提交请求的随机数。未指定 seed 且首次抽样就失败时，重试会重新初始化 RNG。[执行后端](../myvllm/cpu_runner.py) · [调度器](../myvllm/scheduler.py)
+SamplingParams 随 Request 进入调度器，再随 BatchItem 传给 runner。中间 prefill chunk 的 sample 标记为假，跳过 lm_head 和采样；结束 prefill 或执行 decode 时才需要选 token。参考实现为每个随机请求在第一次抽样时初始化一个 `torch.Generator`。直接调用 Sampler.sample 时，带 seed 的随机策略需要显式传入已经初始化的 generator，连续抽样复用同一个实例。后续 step 使用该请求已提交的 RNG 状态副本，整批执行成功后与 KV/GDN 状态一起提交；请求结束时一并释放。这样同批另一个请求执行失败，重试不会悄悄跳过一次已提交请求的随机数。未指定 seed 且首次抽样就失败时，重试会重新初始化 RNG。[执行后端](../myvllm/runner.py) · [调度器](../myvllm/scheduler.py)
 
 固定 seed 可以重放相同 logits、实现和运行环境下的抽样序列。改变模型精度、后端或 PyTorch 版本时，logits 或随机算法可能变化。EOS 由 Engine 在选出 token 后检查；EOS 也计入输出 token 数。
 

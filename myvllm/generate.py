@@ -1,11 +1,13 @@
-"""Offline text completion with the eager CPU backend."""
+"""Offline text completion with paged KV caching."""
 import argparse
 import json
 from pathlib import Path
 
+import torch
 from transformers import AutoTokenizer
 
-from .cpu_runner import CPURunner, load_text_model
+from .paged_kv import cuda_paged_kernel
+from .runner import TorchRunner, load_text_model
 from .engine import Engine
 from .sampling_params import SamplingParams
 
@@ -16,6 +18,10 @@ def main():
     parser.add_argument("prompt", help="raw text completion prompt")
     parser.add_argument("--max-new-tokens", type=int, default=2)
     parser.add_argument("--token-budget", type=int, default=64)
+    parser.add_argument("--device", choices=("cpu", "cuda"), help="default: CUDA when available, else CPU")
+    parser.add_argument("--kv-cache", choices=("paged", "contiguous"), default="paged")
+    parser.add_argument("--kv-blocks", type=int, help="override automatic physical block count")
+    parser.add_argument("--block-size", type=int, help="slots per block (CPU: 16, CUDA: 256)")
     parser.add_argument("--temperature", type=float, default=0.0, help="0 uses greedy decoding")
     parser.add_argument("--top-k", type=int, default=0, help="maximum candidates (0 or -1 disables)")
     parser.add_argument("--top-p", type=float, default=1.0, help="nucleus probability threshold")
@@ -23,6 +29,18 @@ def main():
     args = parser.parse_args()
     if args.max_new_tokens < 1 or args.token_budget < 1:
         parser.error("--max-new-tokens and --token-budget must be positive")
+    if (args.block_size is not None and args.block_size < 1) or (args.kv_blocks is not None and args.kv_blocks < 1):
+        parser.error("--kv-blocks and --block-size must be positive")
+    if args.kv_cache == "contiguous" and (args.kv_blocks is not None or args.block_size is not None):
+        parser.error("--kv-blocks and --block-size require --kv-cache paged")
+    device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
+    if device == "cuda" and not torch.cuda.is_available():
+        parser.error("CUDA device unavailable")
+    if device == "cuda" and args.kv_cache == "paged":
+        try:
+            cuda_paged_kernel(args.block_size or 256)
+        except (ImportError, ValueError) as exc:
+            parser.error(str(exc))
     try:
         sampling_params = SamplingParams(temperature=args.temperature, top_k=args.top_k,
                                          top_p=args.top_p, seed=args.seed)
@@ -36,7 +54,10 @@ def main():
     settings = json.loads(config_path.read_text()) if config_path.exists() else {}
     eos = settings.get("eos_token_id", tokenizer.eos_token_id)
     eos_ids = [eos] if isinstance(eos, int) else eos or []
-    runner = CPURunner(load_text_model(args.model), tokenizer_vocab_size=len(tokenizer))
+    max_positions = len(tokens) + args.max_new_tokens - 1
+    runner = TorchRunner(load_text_model(args.model, device=device), tokenizer_vocab_size=len(tokenizer),
+                         kv_cache=args.kv_cache, kv_blocks=args.kv_blocks, block_size=args.block_size,
+                         max_cache_tokens=max_positions if args.kv_cache == "paged" else None)
     engine = Engine(runner, token_budget=args.token_budget, eos_ids=eos_ids)
     engine.add_request(tokens, max_new_tokens=args.max_new_tokens, sampling_params=sampling_params)
     output = []

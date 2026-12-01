@@ -21,7 +21,7 @@ MyVLLM 是面向 **Qwen3.8-27B 纯文本生成**的推理引擎，以 GPU 为主
 
 ### 缓存
 
-- [ ] **Paged KV Cache** — 用 block pool 管理物理块，用每个请求的 block table 和 slot mapping 定位 K/V。在 block 边界及其前后各一个 token 的位置，对照 contiguous KV cache 验证输出。[已实现的块分配与寻址](docs/block-pool.md)
+- [x] **Paged KV Cache** — 默认使用固定 block pool，按请求的 block table 定位 K/V。离线生成自动估算块数，`--kv-blocks` 可覆盖容量。在 block 边界及其前后各一个 token 的位置，对照 contiguous KV cache 验证输出。[块分配、模型读写与 logits 验证](docs/block-pool.md)
 - [ ] **GDN State Pool** — 两个请求交错解码时分别与独立运行对齐；结束或取消后，复用槽位的新请求与从空状态启动的结果一致。
 - [ ] **Prefix Caching** — 对混合模型按 block hash 查找共享前缀，从 KV 和 GDN 快照都有效的位置恢复。验证共享前缀后分叉、部分命中和淘汰，记录实际省去的 prefill token 数。
 
@@ -32,7 +32,7 @@ MyVLLM 是面向 **Qwen3.8-27B 纯文本生成**的推理引擎，以 GPU 为主
 - [ ] **Speculative Decoding（greedy）** — 首版用请求历史中的 n-gram 提议后续 token，由 Qwen3.8 一次前向验证整段草稿。覆盖无草稿、全部接受、部分接受、首个即拒绝、EOS 和输出长度上限。逐 token 对照普通 greedy 解码，并验证 KV、GDN 的 conv state 与 recurrent state都恢复到已确认且实际执行过的 token 边界。
 - [ ] **Native MTP** — 加载 Qwen3.8-27B checkpoint 的 `mtp.*` 参数，使用目标模型的 hidden states和已选 token 生成候选。先对齐单步草稿 logits，再验证多步提议与拒绝后的续算。复用 greedy 验证与状态回滚路径。[官方权重索引](https://huggingface.co/Qwen/Qwen3.8-27B/blob/37561816e66b5b9153b1b64c10968c18c1e6f4a0/model.safetensors.index.json)
 - [ ] **DFlash2 Block Drafting** — 接入与 Qwen3.8-27B 配套的独立草稿模型，按其配置采集目标层的 hidden states并并行提议一块候选。覆盖部分接受后下一块的特征与缓存位置对齐，逐 token 对照普通 greedy 输出。[草稿模型配置](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2/blob/main/config.json)
-- [ ] **PagedAttention 与 GDN kernels** — 接入直接按 block table 读取 K/V 的 attention kernel。对照现有 PyTorch 路径验证 attention 和 GDN 的数值误差，分别测量 prefill 和 decode 的 kernel 耗时。
+- [ ] **PagedAttention 与 GDN kernels** — 验证 CUDA 分页 FlashAttention 后端，接入优化的 GDN kernel。对照现有 PyTorch 路径验证 attention 和 GDN 的数值误差，分别测量 prefill 和 decode 的 kernel 耗时。
 - [ ] **Decode CUDA Graph** — 覆盖不同 batch 桶及 eager 回退；验证填充槽位不会修改活跃请求的状态，测量开关前后的 decode 耗时。
 - [ ] **Overlap Scheduling** — 在新请求加入、取消及结束时验证结果归属和资源回收，用 trace 检查 CPU 调度与 GPU 执行的重叠区间。
 - [ ] **Tensor Parallelism（TP）** — 在真实双卡上验证 TP=2 权重切分、集合通信和各 rank 的请求顺序，以 TP=1 输出为正确性参照。

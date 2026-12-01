@@ -5,6 +5,8 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from .paged_kv import CPUPageView, CUDAPageView
+
 
 @dataclass(frozen=True)
 class AttentionState:
@@ -18,7 +20,7 @@ class DeltaState:
     memory: Tensor
 
 
-LayerState = AttentionState | DeltaState
+LayerState = AttentionState | DeltaState | CPUPageView | CUDAPageView | None
 
 
 def normalize(x: Tensor, eps: float) -> Tensor:
@@ -69,20 +71,26 @@ class GatedAttention(nn.Module):
         length = x.shape[0]
         q, gate = self.q_proj(x).reshape(length, -1, 2 * self.head_dim).chunk(2, dim=-1)
         k = self.k_proj(x).reshape(length, -1, self.head_dim)
-        v = self.v_proj(x).reshape(length, -1, self.head_dim).transpose(0, 1)
-        q = self.rotate(self.q_norm(q), positions).transpose(0, 1)
-        k = self.rotate(self.k_norm(k), positions).transpose(0, 1)
-        if state is not None:
-            k = torch.cat((state.keys, k), dim=1)
-            v = torch.cat((state.values, v), dim=1)
-        keys = k.repeat_interleave(self.groups, dim=0)
-        values = v.repeat_interleave(self.groups, dim=0)
-        scores = (q @ keys.transpose(-1, -2)) * self.head_dim ** -0.5
-        future = torch.arange(k.shape[1], device=x.device) > positions[:, None]
-        weights = scores.masked_fill(future, -torch.inf).softmax(dim=-1, dtype=torch.float32)
-        context = (weights.to(v.dtype) @ values).transpose(0, 1)
+        v = self.v_proj(x).reshape(length, -1, self.head_dim)
+        q = self.rotate(self.q_norm(q), positions)
+        k = self.rotate(self.k_norm(k), positions)
+        if isinstance(state, (CPUPageView, CUDAPageView)):
+            context = state.attend(q, k, v)
+            next_state = None  # The runner owns the persistent layer buffers.
+        else:
+            q, k, v = q.transpose(0, 1), k.transpose(0, 1), v.transpose(0, 1)
+            if state is not None:
+                k = torch.cat((state.keys, k), dim=1)
+                v = torch.cat((state.values, v), dim=1)
+            next_state = AttentionState(k, v)
+            keys = k.repeat_interleave(self.groups, dim=0)
+            values = v.repeat_interleave(self.groups, dim=0)
+            scores = (q @ keys.transpose(-1, -2)) * self.head_dim ** -0.5
+            future = torch.arange(k.shape[1], device=x.device) > positions[:, None]
+            weights = scores.masked_fill(future, -torch.inf).softmax(dim=-1, dtype=torch.float32)
+            context = (weights.to(v.dtype) @ values).transpose(0, 1)
         output = self.o_proj((context * gate.sigmoid()).reshape(length, -1))
-        return output, AttentionState(k, v)
+        return output, next_state
 
 
 class DeltaNorm(nn.Module):

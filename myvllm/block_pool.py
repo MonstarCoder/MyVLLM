@@ -1,7 +1,8 @@
 """Per-request addressing for a fixed pool of KV blocks."""
 
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from itertools import islice
 
@@ -35,6 +36,20 @@ class BlockPool:
 
     def append(self, request_id: int, *, position: int, num_tokens: int) -> tuple[int, ...]:
         """Reserve a contiguous logical range and return its physical slot IDs."""
+        with self.reserve(request_id, position=position, num_tokens=num_tokens) as slots:
+            return slots
+
+    @contextmanager
+    def reserve(self, request_id: int, *, position: int, num_tokens: int) -> Iterator[tuple[int, ...]]:
+        """Expose individual slot IDs to callers that need a slot mapping."""
+        with self.reserve_blocks(request_id, position=position, num_tokens=num_tokens):
+            blocks = self._tables[request_id].blocks
+            yield tuple(_slot(blocks, i, self._block_size)
+                        for i in range(position, position + num_tokens))
+
+    @contextmanager
+    def reserve_blocks(self, request_id: int, *, position: int, num_tokens: int) -> Iterator[tuple[int, ...]]:
+        """Yield only new physical block IDs; restore the original table on failure."""
         if type(position) is not int or position < 0:
             raise ValueError("position must be a non-negative integer")
         if type(num_tokens) is not int or num_tokens <= 0:
@@ -51,20 +66,23 @@ class BlockPool:
         if needed > len(self._free):
             raise MemoryError(f"need {needed} additional KV blocks, have {len(self._free)}")
 
-        # Prepare the result before publishing any allocation. Only the old
-        # tail block (if partial) and the newly selected blocks can be written.
         new_blocks = tuple(islice(self._free, needed))
-        offset = position % self._block_size
-        write_blocks = (table.blocks[-1], *new_blocks) if offset else new_blocks
-        slots = tuple(_slot(write_blocks, i, self._block_size)
-                      for i in range(offset, offset + num_tokens))
-
         table.blocks.extend(new_blocks)
         self._tables[request_id] = table
         table.length = end
         for _ in new_blocks:
             self._free.popleft()
-        return slots
+        try:
+            yield new_blocks
+        except BaseException:
+            table = self._tables[request_id]
+            keep = (position + self._block_size - 1) // self._block_size
+            while len(table.blocks) > keep:
+                self._free.appendleft(table.blocks.pop())
+            table.length = position
+            if position == 0:
+                del self._tables[request_id]
+            raise
 
     def block_table(self, request_id: int) -> tuple[int, ...]:
         """Return a snapshot in logical block order."""

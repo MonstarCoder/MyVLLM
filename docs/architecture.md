@@ -55,7 +55,7 @@ sequenceDiagram
     C->>C: print(text)
 ```
 
-**启动时加载一次。** CLI 先检查参数、编码 prompt，空输入可以在读取大权重前报错。随后读取 `generation_config.json` 中的 EOS 设置，缺省时使用 tokenizer 的 EOS。`load_text_model()` 用 `AutoConfig` 取文本配置，在 meta device 上建立 `QwenText` 的参数形状，再读取 safetensors 分片、校验参数并绑定权重。CLI 随后用模型初始化执行后端，将后端实例传给 Engine。[CLI 入口](../myvllm/generate.py) · [加载与执行](../myvllm/cpu_runner.py)
+**启动时加载一次。** CLI 先检查参数、编码 prompt，空输入可以在读取大权重前报错。随后读取 `generation_config.json` 中的 EOS 设置，缺省时使用 tokenizer 的 EOS。`load_text_model()` 用 `AutoConfig` 取文本配置，在 meta device 上建立 `QwenText` 的参数形状，再读取 safetensors 分片、校验参数并绑定权重。CLI 随后用模型初始化执行后端，将后端实例传给 Engine。[CLI 入口](../myvllm/generate.py) · [加载与执行](../myvllm/runner.py)
 
 **每个请求入队一次，每个 step 只算本轮输入。** 上例的 prompt 有 5 个 token，预算 64 足够在第一轮完成 prefill。模型通过 embedding、decoder layers 和 final norm 得到 hidden states；runner 用最后一个位置预测出 token `11751`（` Paris`）。此时 cache 覆盖输入位置 0–4。第二轮才把 `11751` 放在位置 5，带上之前的状态做 decode，得到 token `13`（句点）。长 prompt 若被切块，中间轮仍会更新 cache，事件列表可以为空。[层内计算与缓存形状](model-forward.md) · [分块示例](engine-step.md)
 
@@ -82,7 +82,7 @@ sequenceDiagram
 
 BatchItem 携带逻辑位置和请求 ID。执行后端用前者计算位置编码，用后者找到对应请求的逐层状态。full attention 需要历史 token 的 K/V，GDN 需要同一边界的 conv state 和 recurrent state。因此调度器应保留逻辑 token 位置，物理页号和状态槽交给缓存管理器。每次接入真实缓存都需要定义分配、执行成功后提交、失败处理和请求结束时释放的顺序。
 
-Paged KV Cache 管理 K/V 的存储位置，PagedAttention 通过 block table 读取这些 K/V 来计算 attention。例如 block size 为 4、请求的 block table 为 `[7, 2]` 时，逻辑位置 5 位于物理块 2 的 offset 1。该位置的 query 读取块 7 的四个槽和块 2 的前两个槽。接入 GPU PagedAttention 时，可以将相同输入的 logits 与 contiguous KV cache 的参考结果逐位置对照。[参考实现](../myvllm/qwen_text.py) · [PagedAttention 论文](https://arxiv.org/abs/2309.06180)
+Paged KV Cache 管理 K/V 的存储位置，PagedAttention 通过 block table 读取这些 K/V 来计算 attention。例如 block size 为 4、请求的 block table 为 `[7, 2]` 时，逻辑位置 5 位于物理块 2 的 offset 1。该位置的 query 读取块 7 的四个槽和块 2 的前两个槽。默认生成使用 Paged KV Cache。CUDA 后端将块表和有效前缀长度直接传入 FlashAttention。contiguous 路径可通过 `--kv-cache contiguous` 显式启用，逐位置对照相同输入的 logits。[参考实现](../myvllm/qwen_text.py) · [PagedAttention 论文](https://arxiv.org/abs/2309.06180)
 
 以计划中的 prefix caching 为例，同一个请求若有前 512 个 token 的 KV，却只有位置 384 的有效 GDN 快照，可从前 384 个 token 的共同边界恢复。下一步输入的零基位置是 384。恢复时若把较早的状态配上较晚的输入，形状通常依然合法，但后续 logits 会偏离完整重算。后续章节应以共享前缀分叉的实例验证这一点。
 

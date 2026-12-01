@@ -7,10 +7,10 @@ flowchart TD
     A["AutoConfig 读取文本配置"] --> B["在 meta 设备建立参数形状"]
     B --> C["映射 safetensors 文本权重"]
     D["AutoTokenizer 编码文本"] --> E["Engine 分配请求 ID 并组批"]
-    E --> F["CPURunner 按请求取出层状态"]
+    E --> F["TorchRunner 按请求取出层状态"]
     C --> G["QwenText 计算本轮隐藏向量"]
     F --> G
-    G --> H["保存 contiguous KV cache 与 GDN 状态"]
+    G --> H["默认把新 K/V 写入物理块，保存 GDN 状态"]
     G --> I["需要采样时投影末位置，交给 Sampler"]
     I --> J["Engine 发布 token，结束时释放请求状态"]
 ```
@@ -19,17 +19,17 @@ flowchart TD
 
 先通过 AutoConfig 取 text_config，其中 layer_types 决定每一层使用 GDN 还是 full attention。加载器先在 meta 设备建立模块，以参数名和形状描述模型，此时没有分配随机的 27B 权重。然后逐个打开 safetensors 分片，将 model.language_model 前缀下的参数映射到文本主干，并单独处理 lm_head.weight。视觉参数和 MTP 分支属于此 checkpoint 的其他计算路径。
 
-例如，`model.language_model.layers.0.linear_attn.A_log` 映射到 `layers.0.linear_attn.A_log`。先检查名称、形状及重复键，再以 strict=True、assign=True 绑定张量。这让缺少一层权重直接表现为加载错误，也避免为目标参数额外复制完整模型。[加载器](../myvllm/cpu_runner.py) · [模型结构](../myvllm/qwen_text.py)
+例如，`model.language_model.layers.0.linear_attn.A_log` 映射到 `layers.0.linear_attn.A_log`。先检查名称、形状及重复键，再以 strict=True、assign=True 绑定张量。这让缺少一层权重直接表现为加载错误，也避免为目标参数额外复制完整模型。[加载器](../myvllm/runner.py) · [模型结构](../myvllm/qwen_text.py)
 
 ## 两类层要保存什么
 
-full attention 保存形状为 `[num_kv_heads, seq_len, head_dim]` 的 K 和 V。对于纯文本，三个 MRoPE 位置轴使用相同位置，可直接对每个头的旋转部分做一维 RoPE。假设旧 KV 有两个位置，本轮再输入两个 token，本轮第一个 query 位于位置 2，能看到键 0、1、2；第二个 query 可以再看到键 3。代码用 query 的绝对位置构造 causal mask。若直接对这个 2×4 矩阵取左上角下三角，会错误地遮住历史上下文。
+contiguous 对照路径为每条请求保存形状为 `[num_kv_heads, seq_len, head_dim]` 的 K 和 V。对于纯文本，三个 MRoPE 位置轴使用相同位置，可直接对每个头的旋转部分做一维 RoPE。假设旧 KV 有两个位置，本轮再输入两个 token，本轮第一个 query 位于位置 2，能看到键 0、1、2；第二个 query 可以再看到键 3。代码用 query 的绝对位置构造 causal mask。若直接对这个 2×4 矩阵取左上角下三角，会错误地遮住历史上下文。
 
 GDN 保存两部分。conv state 保存最近 `kernel_size - 1` 个原始投影；新块与这段历史拼接后，跨块的第一个 token 也有完整左上下文。recurrent state S 使用 FP32，形状为 `[value 头数, key 维度, value 维度]`。对每个 token，先按学习到的衰减系数缩放 S，用 k 读取预测值，再以 beta 调节的预测误差更新 S，最后用 q 读取输出。拆成多个块时，两类状态都按请求 ID 传给下一步。
 
-用 Python 装配这个后端时，文本生成使用 `CPURunner(model, tokenizer_vocab_size=len(tokenizer))`，只处理模型 token ID 时可以省略词表大小，使用完整的输出行。
+用 Python 装配这个后端时，文本生成使用 `TorchRunner(model, tokenizer_vocab_size=len(tokenizer))`，只处理模型 token ID 时可以省略词表大小，使用完整的输出行。
 
-`CPURunner` 在一轮内依次执行请求，先收集全部新状态，再更新请求表。计算新状态时保留旧张量，因此同批较晚的请求报错时，较早的请求还能从原位置重试。中间 prefill 块保留状态并跳过输出投影，完整 prompt 的末位置和每次 decode 才投影到词表。得到的 logits 交给 [Sampler](sampling.md)，默认使用 greedy。Engine 判定 EOS 或达到输出上限时调用 release。[请求执行](../myvllm/cpu_runner.py) · [请求结束](../myvllm/engine.py)
+`TorchRunner` 在一轮内依次执行请求，先收集全部新状态，再更新请求表。GDN 暂存新状态，Paged KV Cache 只写旧前缀之后的槽位。同批较晚的请求报错时，执行后端撤销块预留，较早的请求可以从原位置重试。中间 prefill 块保留状态并跳过输出投影，完整 prompt 的末位置和每次 decode 才投影到词表。得到的 logits 交给 [Sampler](sampling.md)，默认使用 greedy。Engine 判定 EOS 或达到输出上限时调用 release。[请求执行](../myvllm/runner.py) · [请求结束](../myvllm/engine.py)
 
 ## 复现生成与数值验证
 
@@ -57,7 +57,7 @@ python -m unittest discover -s tests -v
 | decode，位置 5 | 13 / 13 | 0.125000 | 0.018039 |
 | decode，位置 6 | 198 / 198 | 0.125000 | 0.017827 |
 
-三个位置的 greedy 选择一致，BF16 logits 存在可测的数值差异。本次记录覆盖单条短 prompt。FP32 小配置用严格容差检验公式及分块一致性；真实 BF16 数据用于追踪整个模型的累计误差。CPU 后端按请求串行执行，持续拼接 KV，并对 GDN 逐 token 递推，正式性能对测另行进行。
+三个位置的 greedy 选择一致，BF16 logits 存在可测的数值差异。本次记录覆盖单条短 prompt。FP32 小配置用严格容差检验公式及分块一致性；真实 BF16 数据用于追踪整个模型的累计误差。上述逐步对照脚本直接调用模型的 contiguous 路径，按请求串行执行，持续拼接 KV，并对 GDN 逐 token 递推。分页配置共用同一模型，使用物理槽位写入 K/V。[分页读写与对照](block-pool.md#一次-forward-怎样读写物理块)
 
 ## 怎样解读两种数值验证
 
