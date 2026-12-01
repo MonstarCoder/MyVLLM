@@ -21,7 +21,7 @@ MyVLLM 是面向 **Qwen3.8-27B 纯文本生成**的推理引擎，以 GPU 为主
 
 ### 缓存
 
-- [ ] **Paged KV Cache** — 用 block pool 管理物理块，用每个请求的 block table 和 slot mapping 定位 K/V。在 block 边界及其前后各一个 token 的位置，对照 contiguous KV cache 验证输出。
+- [ ] **Paged KV Cache** — 用 block pool 管理物理块，用每个请求的 block table 和 slot mapping 定位 K/V。在 block 边界及其前后各一个 token 的位置，对照 contiguous KV cache 验证输出。[已实现的块分配与寻址](docs/block-pool.md)
 - [ ] **GDN State Pool** — 两个请求交错解码时分别与独立运行对齐；结束或取消后，复用槽位的新请求与从空状态启动的结果一致。
 - [ ] **Prefix Caching** — 对混合模型按 block hash 查找共享前缀，从 KV 和 GDN 快照都有效的位置恢复。验证共享前缀后分叉、部分命中和淘汰，记录实际省去的 prefill token 数。
 
