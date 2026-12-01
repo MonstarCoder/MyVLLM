@@ -45,6 +45,18 @@ class Engine:
         )
         return request_id
 
+    def cancel_request(self, request_id: int) -> bool:
+        """Remove a request between steps and release any allocated state."""
+        if request_id not in self._requests:
+            return False
+        self._remove_request(request_id)
+        return True
+
+    def _remove_request(self, request_id: int) -> None:
+        if self._release is not None:
+            self._release(request_id)
+        del self._requests[request_id]
+
     @property
     def has_requests(self) -> bool:
         return bool(self._requests)
@@ -68,7 +80,5 @@ class Engine:
                 finished = request.generated == request.max_new_tokens or token in self._eos_ids
                 events.append(TokenEvent(item.request_id, token, finished))
                 if finished:
-                    if self._release is not None:
-                        self._release(item.request_id)
-                    del self._requests[item.request_id]
+                    self._remove_request(item.request_id)
         return events

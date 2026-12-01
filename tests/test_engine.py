@@ -50,6 +50,19 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(engine.step(), [TokenEvent(second, 5, True)])
         self.assertEqual(runner.batches[1][0].position, 1)
 
+    def test_cancel_before_first_step_and_between_prefill_chunks(self):
+        runner = RecordingRunner()
+        engine = Engine(runner, token_budget=1)
+        waiting = engine.add_request([8], max_new_tokens=1)
+        partial = engine.add_request([3, 4], max_new_tokens=1)
+        other = engine.add_request([9], max_new_tokens=1)
+        self.assertTrue(engine.cancel_request(waiting))
+        self.assertEqual(engine.step(), [])
+        self.assertTrue(engine.cancel_request(partial))
+        self.assertFalse(engine.cancel_request(partial))
+        self.assertEqual(engine.step(), [TokenEvent(other, 10, True)])
+        self.assertFalse(engine.has_requests)
+
     def test_invalid_result_leaves_host_progress_unchanged(self):
         class BadFirstReply(RecordingRunner):
             def execute(self, batch):

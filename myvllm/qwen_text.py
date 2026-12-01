@@ -5,6 +5,7 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from .gdn_pool import DeltaState, GDNSlot
 from .paged_kv import CPUPageView, CUDAPageView
 
 
@@ -12,12 +13,6 @@ from .paged_kv import CPUPageView, CUDAPageView
 class AttentionState:
     keys: Tensor
     values: Tensor
-
-
-@dataclass(frozen=True)
-class DeltaState:
-    history: Tensor
-    memory: Tensor
 
 
 LayerState = AttentionState | DeltaState | CPUPageView | CUDAPageView | None
@@ -130,7 +125,7 @@ class GatedDeltaNet(nn.Module):
         heads = heads * torch.rsqrt(heads.square().sum(dim=-1, keepdim=True) + 1e-6)
         return heads.repeat_interleave(self.value_heads // self.key_heads, dim=1)
 
-    def forward(self, x, positions, state):
+    def forward(self, x, positions, state, output: DeltaState | None = None):
         length = x.shape[0]
         raw = self.in_proj_qkv(x).T
         width = self.conv1d.kernel_size[0] - 1
@@ -145,21 +140,33 @@ class GatedDeltaNet(nn.Module):
         decay = (-self.A_log.float().exp() *
                  F.softplus(self.in_proj_a(x).float() + self.dt_bias.float())).exp()
         beta = self.in_proj_b(x).sigmoid().float()
+        dest = output.memory if output is not None else None
         if state is None:
-            memory = v.new_zeros(self.value_heads, self.key_dim, self.value_dim)
+            memory = dest.zero_() if dest is not None else v.new_zeros(
+                self.value_heads, self.key_dim, self.value_dim)
         else:
             memory = state.memory
+        if dest is None and length > 1 and torch.is_inference_mode_enabled():
+            # A cold chunk needs only one writable recurrence buffer. The
+            # incoming request memory remains committed until the batch succeeds.
+            dest = memory if state is None else torch.empty_like(memory)
         outputs = []
         for i in range(length):
-            memory = memory * decay[i, :, None, None]
+            memory = torch.mul(memory, decay[i, :, None, None], out=dest)
             key = k[i, :, :, None]
             prediction = (memory * key).sum(dim=1)
             correction = (v[i] - prediction) * beta[i, :, None]
-            memory = memory + key * correction[:, None, :]
+            memory = torch.add(memory, key * correction[:, None, :], out=dest)
             outputs.append((memory * q[i, :, :, None]).sum(dim=1))
         gate = self.in_proj_z(x).reshape(length, self.value_heads, self.value_dim)
         out = self.norm(torch.stack(outputs).to(x.dtype), gate)
-        return self.out_proj(out.flatten(1)), DeltaState(window[:, length:].contiguous(), memory)
+        tail = window[:, length:]
+        if output is not None and output.history.dtype == tail.dtype:
+            output.history.copy_(tail)
+            next_state = output
+        else:
+            next_state = DeltaState(tail.contiguous(), memory)
+        return self.out_proj(out.flatten(1)), next_state
 
 
 class MLP(nn.Module):
@@ -187,9 +194,12 @@ class DecoderLayer(nn.Module):
         self.post_attention_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
         self.mlp = MLP(cfg)
 
-    def forward(self, x, positions, state):
-        mixer = self.self_attn if self.layer_type == "full_attention" else self.linear_attn
-        update, new_state = mixer(self.input_layernorm(x), positions, state)
+    def forward(self, x, positions, state, output=None):
+        normed = self.input_layernorm(x)
+        if self.layer_type == "full_attention":
+            update, new_state = self.self_attn(normed, positions, state)
+        else:
+            update, new_state = self.linear_attn(normed, positions, state, output)
         x = x + update
         return x + self.mlp(self.post_attention_layernorm(x)), new_state
 
@@ -205,12 +215,16 @@ class QwenText(nn.Module):
         self.lm_head = nn.Linear(cfg.hidden_size, cfg.vocab_size, bias=False)
 
     def forward(self, tokens: Tensor, position: int = 0,
-                states: tuple[LayerState, ...] = ()) -> tuple[Tensor, tuple[LayerState, ...]]:
+                states: tuple[LayerState, ...] = (), *,
+                gdn_slot: GDNSlot | None = None) -> tuple[Tensor, tuple[LayerState, ...]]:
         """Consume a contiguous chunk and return its hidden states plus a fresh cache."""
         x = self.embed_tokens(tokens)
         positions = torch.arange(position, position + len(tokens), device=x.device)
         next_states = []
         for index, layer in enumerate(self.layers):
-            x, state = layer(x, positions, states[index] if states else None)
+            output = gdn_slot[index] if gdn_slot is not None else None
+            x, state = layer(x, positions, states[index] if states else None, output)
+            if gdn_slot is not None and layer.layer_type == "linear_attention":
+                gdn_slot[index] = state
             next_states.append(state)
         return self.norm(x), tuple(next_states)

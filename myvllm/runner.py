@@ -6,6 +6,7 @@ import torch
 from safetensors import safe_open
 from transformers import AutoConfig
 
+from .gdn_pool import GDNStatePool
 from .paged_kv import PagedKVCache, cache_block_count
 from .qwen_text import LayerState, QwenText
 from .sampler import Sampler
@@ -64,6 +65,7 @@ class TorchRunner:
             self.paged_kv = PagedKVCache(model, num_blocks=kv_blocks, block_size=block_size)
         elif kv_blocks is not None or block_size is not None or max_cache_tokens is not None:
             raise ValueError("KV pool options require paged KV cache")
+        self.gdn_pool = GDNStatePool(len(model.layers))
         self._requests: dict[int, tuple[int, tuple[LayerState, ...], torch.Generator | None]] = {}
 
     @torch.inference_mode()
@@ -72,13 +74,17 @@ class TorchRunner:
         updates = {}
         with ExitStack() as reservations:
             for item in batch:
+                if item.request_id in updates:
+                    raise ValueError(f"duplicate request {item.request_id} in batch")
                 position, states, rng = self._requests.get(item.request_id, (0, (), None))
                 if position != item.position:
                     raise ValueError(f"cache position mismatch for request {item.request_id}")
                 if self.paged_kv is not None:
                     states = reservations.enter_context(self.paged_kv.reserve(
                         item.request_id, position, len(item.token_ids), states))
-                hidden, states = self.model(torch.tensor(item.token_ids, device=self.device), position, states)
+                slot = reservations.enter_context(self.gdn_pool.reserve(item.request_id))
+                tokens = torch.tensor(item.token_ids, device=self.device)
+                hidden, states = self.model(tokens, position, states, gdn_slot=slot)
                 if item.sample:
                     params = item.sampling_params
                     if not params.greedy:
@@ -99,5 +105,6 @@ class TorchRunner:
 
     def release(self, request_id: int) -> None:
         self._requests.pop(request_id, None)
+        self.gdn_pool.release(request_id)
         if self.paged_kv is not None:
             self.paged_kv.release(request_id)
