@@ -67,12 +67,12 @@ sequenceDiagram
 |---|---|---|
 | [Engine.add_request](../../myvllm/engine/core.py) | prompt token ID、输出上限 → 请求 ID | 引擎保存 prompt 的不可变副本，分配单调递增的 ID。外部修改原始列表不会更改排队中的输入。 |
 | [plan_batch](../../myvllm/engine/scheduler.py) | 活跃请求、每轮 token 预算 → 一组 BatchItem | 调度器只读请求。每个条目给出请求 ID、本轮 token、起始逻辑位置、阶段和采样标记。 |
-| [ModelRunner.execute](../../myvllm/engine/core.py) | 整批 BatchItem → 按请求 ID 索引的采样结果 | 后端决定如何执行这一批 token，只为标记了 `sample` 的条目返回结果。Engine 用请求 ID 把结果交回对应的请求。 |
+| [ModelRunner.execute](../../myvllm/engine/core.py) | 整批 BatchItem → 按请求 ID 索引的采样结果 | 后端决定如何执行这一批 token，只为标记了 `sample` 的条目返回结果。普通采样返回一个 token ID。greedy 草稿验证返回本轮确认的有序 token 元组。Engine 按请求 ID 交付结果。 |
 | [Engine.step](../../myvllm/engine/core.py) | 后端结果 → 零个或多个 TokenEvent | 引擎核对返回的请求集合，更新进度，在 EOS 或输出长度达到上限时移除请求。 |
 
 这样划分有两个直接作用。第一，同一份批次计划可以用确定性后端检查位置、归属和终止条件，也可以交给模型做数值验证。第二，以请求 ID 关联结果，允许批次中只有部分请求需要采样。如果按返回列表的下标分配结果，未完成 prefill 的请求容易领到其他请求的 token。
 
-## 为什么先采用同步、单阶段的批次
+## 同步批次怎样提交
 
 一次 step 内先确定批次，后端完成执行后再更新请求。这给“已经算过多少 token”提供了唯一的提交位置。调度器按队列次序选择本轮的 prefill 与 decode。完成的请求退出队列，本轮已服务的活跃请求移到队尾。多请求共用一次模型 forward。[混合批次轨迹](continuous-batching.md)
 

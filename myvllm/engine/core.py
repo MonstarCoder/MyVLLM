@@ -7,12 +7,13 @@ from itertools import count
 from typing import Protocol
 
 from myvllm.sampling.params import SamplingParams
+from myvllm.engine.ngram import NgramHistory, lookup_bounds
 from myvllm.engine.scheduler import BatchItem, Request, plan_batch
 
 
 class ModelRunner(Protocol):
-    def execute(self, batch: tuple[BatchItem, ...]) -> Mapping[int, int]:
-        """Return one next-token ID for each item marked for sampling."""
+    def execute(self, batch: tuple[BatchItem, ...]) -> Mapping[int, int | tuple[int, ...]]:
+        """Return one ID per sampled item, or confirmed IDs for a draft verification."""
         ...
 
 
@@ -25,11 +26,16 @@ class TokenEvent:
 
 class Engine:
     def __init__(self, runner: ModelRunner, *, token_budget: int, eos_ids: Sequence[int] = (),
-                 prefill_chunk_size: int | None = None):
+                 prefill_chunk_size: int | None = None, draft_tokens: int = 0,
+                 prompt_lookup_min: int | None = None, prompt_lookup_max: int | None = None):
         if token_budget < 1:
             raise ValueError("token_budget must be positive")
         if prefill_chunk_size is not None and (type(prefill_chunk_size) is not int or prefill_chunk_size < 1):
             raise ValueError("prefill_chunk_size must be a positive integer")
+        if type(draft_tokens) is not int or draft_tokens < 0:
+            raise ValueError("draft_tokens must be a non-negative integer")
+        self._lookup_bounds = lookup_bounds(prompt_lookup_min, prompt_lookup_max)
+        self._draft_tokens = draft_tokens
         self._prefill_chunk_size = prefill_chunk_size
         self._release = getattr(runner, "release", None)
         self._checkpoint_interval = getattr(runner, "prefix_interval", 0)
@@ -53,9 +59,13 @@ class Engine:
         request_id = next(self._ids)
         positions = len(tokens) + max_new_tokens - 1
         claim = self._kv_capacity.claim(positions) if self._kv_capacity else 0
+        history = None
+        if self._draft_tokens and self._token_budget > 1 and sampling_params.greedy and max_new_tokens > 2:
+            history = NgramHistory(tokens, *self._lookup_bounds)
         self._waiting[request_id] = Request(
             request_id, tokens, max_new_tokens, sampling_params=sampling_params, kv_claim=claim,
             service_order=next(self._service_order),
+            history=history,
         )
         return request_id
 
@@ -82,12 +92,26 @@ class Engine:
         available = self._kv_capacity.num_blocks - self._claimed_blocks if self._kv_capacity else None
         batch = plan_batch(self._running.values(), self._waiting.values(), self._token_budget,
                            available_blocks=available, prefill_chunk_size=self._prefill_chunk_size,
+                           draft_tokens=self._draft_tokens, eos_ids=self._eos_ids, kv_capacity=self._kv_capacity,
                            checkpoint_interval=self._checkpoint_interval, prepare_prefill=self._prepare_prefill)
         if not batch:
             return []
         sampled = dict(self._runner.execute(batch))
-        expected = {item.request_id for item in batch if item.sample}
-        if sampled.keys() != expected:
+        expected_count = 0
+        for item in batch:
+            if not item.sample:
+                continue
+            expected_count += 1
+            result = sampled.get(item.request_id)
+            if item.verifies_draft:
+                if (not isinstance(result, tuple) or not 1 <= len(result) <= len(item.token_ids)
+                        or result[:-1] != item.token_ids[1:len(result)]
+                        or any(type(token) is not int or token < 0 for token in result)
+                        or any(token in self._eos_ids for token in result[:-1])):
+                    raise ValueError("invalid greedy verification result")
+            elif type(result) is not int or result < 0:
+                raise ValueError("ordinary sampling requires one token ID")
+        if len(sampled) != expected_count:
             raise ValueError("runner returned token IDs for an unexpected set of requests")
         events = []
         for item in batch:
@@ -96,13 +120,18 @@ class Engine:
                 request = self._waiting.pop(item.request_id)
                 self._running[item.request_id] = request
                 self._claimed_blocks += request.kv_claim
-            request.computed = item.position + len(item.token_ids)
+            result = sampled.get(item.request_id)
+            count = len(result) if isinstance(result, tuple) else len(item.token_ids)
+            request.computed = item.position + count
             if item.sample:
-                token = sampled[item.request_id]
-                request.last_token = token
-                request.generated += 1
-                finished = request.generated == request.max_new_tokens or token in self._eos_ids
-                events.append(TokenEvent(item.request_id, token, finished))
+                tokens = result if isinstance(result, tuple) else (result,)
+                if request.history is not None:
+                    request.history.extend(tokens)
+                request.last_token = tokens[-1]
+                for token in tokens:
+                    request.generated += 1
+                    finished = request.generated == request.max_new_tokens or token in self._eos_ids
+                    events.append(TokenEvent(item.request_id, token, finished))
                 if finished:
                     self._remove_request(item.request_id)
                     continue

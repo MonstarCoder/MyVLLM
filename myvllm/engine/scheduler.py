@@ -6,6 +6,7 @@ from enum import Enum
 from heapq import merge
 from operator import attrgetter
 
+from myvllm.engine.ngram import NgramHistory
 from myvllm.sampling.params import SamplingParams
 
 
@@ -35,6 +36,7 @@ class Request:
     sampling_params: SamplingParams = SamplingParams()
     kv_claim: int = 0
     service_order: int = 0
+    history: NgramHistory | None = None
 
 
 @dataclass(frozen=True)
@@ -45,6 +47,8 @@ class BatchItem:
     token_ids: tuple[int, ...]
     sample: bool
     sampling_params: SamplingParams = SamplingParams()
+    eos_ids: frozenset[int] = frozenset()
+    verifies_draft: bool = False
 
 
 def _admissible(waiting: Iterable[Request], available_blocks: int | None) -> Iterable[Request]:
@@ -59,7 +63,8 @@ def _admissible(waiting: Iterable[Request], available_blocks: int | None) -> Ite
 def plan_batch(running: Iterable[Request], waiting: Iterable[Request], token_budget: int, *,
                prefill_chunk_size: int | None = None, checkpoint_interval: int = 0,
                prepare_prefill: Callable[[int, tuple[int, ...]], int] | None = None,
-               available_blocks: int | None = None) -> tuple[BatchItem, ...]:
+               available_blocks: int | None = None, draft_tokens: int = 0,
+               eos_ids: frozenset[int] = frozenset(), kv_capacity: KVCapacity | None = None) -> tuple[BatchItem, ...]:
     """Merge active turns with the admissible FIFO prefix in service order."""
     batch: list[BatchItem] = []
     requests = merge(running, _admissible(waiting, available_blocks), key=attrgetter("service_order"))
@@ -79,8 +84,14 @@ def plan_batch(running: Iterable[Request], waiting: Iterable[Request], token_bud
         else:
             assert request.last_token is not None
             tokens = (request.last_token,)
+            if request.history is not None:
+                limit = min(draft_tokens, token_budget - 1, request.max_new_tokens - request.generated - 1)
+                if kv_capacity is not None:
+                    limit = min(limit, kv_capacity.num_blocks * kv_capacity.block_size - start - 1)
+                tokens += request.history.propose(limit)
             sample = True
-        batch.append(BatchItem(request.request_id, phase, start, tokens, sample, request.sampling_params))
+        batch.append(BatchItem(request.request_id, phase, start, tokens, sample, request.sampling_params,
+                               eos_ids=eos_ids, verifies_draft=phase is Phase.DECODE and len(tokens) > 1))
         token_budget -= len(tokens)
         if token_budget == 0:
             break

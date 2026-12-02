@@ -217,6 +217,15 @@ class PagedKVCache:
                     self._gpu_tables.pop(request_id, None)
                 raise
 
+    def trim(self, request_id: int, length: int) -> None:
+        self.pool.trim(request_id, length)
+        runs = self._cpu_runs.get(request_id)
+        if runs:
+            while runs and runs[-1][0] >= length:
+                runs.pop()
+        # CUDA reservations slice the device table to its current logical size;
+        # the next append overwrites any stale entries in its unused capacity.
+
     def attach(self, request_id: int, blocks: tuple[int, ...]) -> None:
         """Restore addressing once; all subsequent reserves append private slots."""
         self.pool.attach(request_id, blocks)

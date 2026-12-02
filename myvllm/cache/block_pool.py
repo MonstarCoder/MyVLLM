@@ -86,6 +86,16 @@ class BlockPool:
                 del self._tables[request_id]
             raise
 
+    def trim(self, request_id: int, length: int) -> None:
+        """Discard the unconfirmed suffix of a live speculative reservation."""
+        table = self._tables[request_id]
+        if not 0 < length <= table.length:
+            raise ValueError("invalid committed KV length")
+        keep = (length + self._block_size - 1) // self._block_size
+        self.drop(table.blocks[keep:])
+        del table.blocks[keep:]
+        table.length = length
+
     def block_table(self, request_id: int, start_block: int = 0) -> tuple[int, ...]:
         """Return a snapshot in logical block order."""
         blocks = self._tables[request_id].blocks

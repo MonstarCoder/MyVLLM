@@ -10,6 +10,7 @@ from myvllm.cache.paged_kv import cuda_paged_kernel
 from .runner import TorchRunner
 from .models.loader import load_text_model
 from myvllm.engine import Engine
+from myvllm.engine.ngram import lookup_bounds
 from myvllm.sampling.params import SamplingParams
 
 
@@ -19,6 +20,9 @@ def main():
     parser.add_argument("prompt", help="raw text completion prompt")
     parser.add_argument("--max-new-tokens", type=int, default=2)
     parser.add_argument("--token-budget", type=int, default=64)
+    parser.add_argument("--draft-tokens", type=int, default=0, help="maximum n-gram draft length for greedy decode")
+    parser.add_argument("--prompt-lookup-min", type=int, help="shortest token suffix to match (default range: 2–5)")
+    parser.add_argument("--prompt-lookup-max", type=int, help="longest token suffix to match (one bound fixes n)")
     parser.add_argument("--prefill-chunk-size", type=int, help="maximum prefill tokens per request per step")
     parser.add_argument("--device", choices=("cpu", "cuda"), help="default: CUDA when available, else CPU")
     parser.add_argument("--kv-cache", choices=("paged", "contiguous"), default="paged")
@@ -31,6 +35,8 @@ def main():
     args = parser.parse_args()
     if args.max_new_tokens < 1 or args.token_budget < 1:
         parser.error("--max-new-tokens and --token-budget must be positive")
+    if args.draft_tokens < 0:
+        parser.error("--draft-tokens must be non-negative")
     if args.prefill_chunk_size is not None and args.prefill_chunk_size < 1:
         parser.error("--prefill-chunk-size must be positive")
     if (args.block_size is not None and args.block_size < 1) or (args.kv_blocks is not None and args.kv_blocks < 1):
@@ -46,6 +52,7 @@ def main():
         except (ImportError, ValueError) as exc:
             parser.error(str(exc))
     try:
+        lookup_bounds(args.prompt_lookup_min, args.prompt_lookup_max)
         sampling_params = SamplingParams(temperature=args.temperature, top_k=args.top_k,
                                          top_p=args.top_p, seed=args.seed)
     except ValueError as exc:
@@ -63,7 +70,8 @@ def main():
                          kv_cache=args.kv_cache, kv_blocks=args.kv_blocks, block_size=args.block_size,
                          max_cache_tokens=max_positions if args.kv_cache == "paged" else None)
     engine = Engine(runner, token_budget=args.token_budget, eos_ids=eos_ids,
-                    prefill_chunk_size=args.prefill_chunk_size)
+                    prefill_chunk_size=args.prefill_chunk_size, draft_tokens=args.draft_tokens,
+                    prompt_lookup_min=args.prompt_lookup_min, prompt_lookup_max=args.prompt_lookup_max)
     engine.add_request(tokens, max_new_tokens=args.max_new_tokens, sampling_params=sampling_params)
     output = []
     while engine.has_requests:

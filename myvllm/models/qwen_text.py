@@ -18,12 +18,41 @@ class AttentionState:
 LayerState = AttentionState | DeltaState | CPUPageView | CUDAPageView | None
 
 
+def advance_memory(memory, key, value, decay, beta, dest):
+    key = key[:, :, None]
+    memory = torch.mul(memory, decay[:, None, None], out=dest)
+    prediction = (memory * key).sum(dim=1)
+    correction = (value - prediction) * beta[:, None]
+    return torch.add(memory, key * correction[:, None, :], out=dest)
+
+
+@dataclass
+class GDNReplay:
+    source: DeltaState
+    dest: DeltaState
+    window: Tensor
+    keys: Tensor
+    values: Tensor
+    decay: Tensor
+    beta: Tensor
+
+    def restore(self, count: int) -> None:
+        """Rebuild only the accepted recurrence steps from the committed state."""
+        memory = self.source.memory
+        for i in range(count):
+            memory = advance_memory(memory, self.keys[i], self.values[i], self.decay[i],
+                                    self.beta[i], self.dest.memory)
+        width = self.dest.history.shape[1]
+        self.dest.history.copy_(self.window[:, count:count + width])
+
+
 @dataclass
 class PackedBatch:
     positions: Tensor
     spans: list[slice]
     sources: list[tuple[LayerState, ...]]
     slots: list[GDNSlot]
+    replays: list[list[GDNReplay] | None] | None = None
 
 
 def normalize(x: Tensor, eps: float) -> Tensor:
@@ -151,7 +180,7 @@ class GatedDeltaNet(nn.Module):
         heads = heads * torch.rsqrt(heads.square().sum(dim=-1, keepdim=True) + 1e-6)
         return heads.repeat_interleave(self.value_heads // self.key_heads, dim=1)
 
-    def _recur(self, raw, decay, beta, state, output):
+    def _recur(self, raw, decay, beta, state, output, replay=None):
         length = raw.shape[1]
         width = self.conv1d.kernel_size[0] - 1
         history = raw.new_zeros(raw.shape[0], width) if state is None else state.history
@@ -174,11 +203,7 @@ class GatedDeltaNet(nn.Module):
             dest = memory if state is None else torch.empty_like(memory)
         outputs = []
         for i in range(length):
-            memory = torch.mul(memory, decay[i, :, None, None], out=dest)
-            key = k[i, :, :, None]
-            prediction = (memory * key).sum(dim=1)
-            correction = (v[i] - prediction) * beta[i, :, None]
-            memory = torch.add(memory, key * correction[:, None, :], out=dest)
+            memory = advance_memory(memory, k[i], v[i], decay[i], beta[i], dest)
             outputs.append((memory * q[i, :, :, None]).sum(dim=1))
         tail = window[:, length:]
         if output is not None and output.history.dtype == tail.dtype:
@@ -186,19 +211,23 @@ class GatedDeltaNet(nn.Module):
             next_state = output
         else:
             next_state = DeltaState(tail.contiguous(), memory)
+        if replay is not None:
+            replay.append(GDNReplay(state, next_state, window, k, v, decay, beta))
         return outputs, next_state
 
-    def forward(self, x, positions, state, output=None, *, spans=None):
+    def forward(self, x, positions, state, output=None, *, spans=None, replays=None):
         raw = self.in_proj_qkv(x).T
         decay = (-self.A_log.float().exp() *
                  F.softplus(self.in_proj_a(x).float() + self.dt_bias.float())).exp()
         beta = self.in_proj_b(x).sigmoid().float()
         if spans is None:
-            mixed, next_state = self._recur(raw, decay, beta, state, output)
+            mixed, next_state = self._recur(raw, decay, beta, state, output,
+                                            replays[0] if replays is not None else None)
         else:
             mixed, next_state = [], []
-            for span, source, dest in zip(spans, state, output):
-                part, saved = self._recur(raw[:, span], decay[span], beta[span], source, dest)
+            for row, (span, source, dest) in enumerate(zip(spans, state, output)):
+                part, saved = self._recur(raw[:, span], decay[span], beta[span], source, dest,
+                                          replays[row] if replays is not None else None)
                 mixed.extend(part)
                 next_state.append(saved)
         gate = self.in_proj_z(x).reshape(len(x), self.value_heads, self.value_dim)
@@ -231,12 +260,12 @@ class DecoderLayer(nn.Module):
         self.post_attention_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
         self.mlp = MLP(cfg)
 
-    def forward(self, x, positions, state, output=None, *, spans=None):
+    def forward(self, x, positions, state, output=None, *, spans=None, replays=None):
         normed = self.input_layernorm(x)
         if self.layer_type == "full_attention":
             update, new_state = self.self_attn(normed, positions, state, spans=spans)
         else:
-            update, new_state = self.linear_attn(normed, positions, state, output, spans=spans)
+            update, new_state = self.linear_attn(normed, positions, state, output, spans=spans, replays=replays)
         x = x + update
         return x + self.mlp(self.post_attention_layernorm(x)), new_state
 
@@ -253,7 +282,7 @@ class QwenText(nn.Module):
 
     def forward(self, tokens: Tensor, position: int = 0,
                 states: tuple[LayerState, ...] = (), *,
-                gdn_slot: GDNSlot | None = None, packed: PackedBatch | None = None):
+                gdn_slot: GDNSlot | None = None, packed: PackedBatch | None = None, replays=None):
         """Return hidden rows and updated state for the input sequence or packed requests."""
         if packed is not None:
             return self._forward_packed(tokens, packed)
@@ -262,7 +291,7 @@ class QwenText(nn.Module):
         next_states = []
         for index, layer in enumerate(self.layers):
             output = gdn_slot[index] if gdn_slot is not None else None
-            x, state = layer(x, positions, states[index] if states else None, output)
+            x, state = layer(x, positions, states[index] if states else None, output, replays=replays)
             if gdn_slot is not None and layer.layer_type == "linear_attention":
                 gdn_slot[index] = state
             next_states.append(state)
@@ -275,7 +304,7 @@ class QwenText(nn.Module):
         for index, layer in enumerate(self.layers):
             sources = [state[index] if state else None for state in packed.sources]
             outputs = [slot[index] for slot in packed.slots] if layer.layer_type == "linear_attention" else None
-            x, saved = layer(x, packed.positions, sources, outputs, spans=packed.spans)
+            x, saved = layer(x, packed.positions, sources, outputs, spans=packed.spans, replays=packed.replays)
             for row, state in enumerate(saved):
                 if outputs is not None:
                     packed.slots[row][index] = state

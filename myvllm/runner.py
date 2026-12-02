@@ -6,9 +6,23 @@ import torch
 from myvllm.cache.prefix import PrefixCache
 from myvllm.cache.gdn_pool import GDNStatePool
 from myvllm.cache.paged_kv import PagedKVCache, cache_block_count
-from myvllm.models.qwen_text import LayerState, PackedBatch, QwenText
+from myvllm.models.qwen_text import AttentionState, LayerState, PackedBatch, QwenText
 from myvllm.sampling.sampler import Sampler
 from myvllm.engine.scheduler import BatchItem, KVCapacity, Phase
+
+
+def verify_greedy(item: BatchItem, logits: torch.Tensor) -> tuple[int, ...]:
+    """Accept the matching prefix and emit the first correction or bonus token."""
+    peaks, targets = logits.max(dim=-1)
+    ids = targets.masked_fill(~torch.isfinite(peaks), -1).tolist()
+    confirmed = []
+    for row, token in enumerate(ids):
+        if token < 0:
+            raise ValueError("invalid target logits in greedy verification")
+        confirmed.append(token)
+        if token in item.eos_ids or row + 1 == len(ids) or token != item.token_ids[row + 1]:
+            break
+    return tuple(confirmed)
 
 
 class TorchRunner:
@@ -87,7 +101,7 @@ class TorchRunner:
                 self.gdn_pool.discard_idle()
 
     @torch.inference_mode()
-    def execute(self, batch: tuple[BatchItem, ...]) -> dict[int, int]:
+    def execute(self, batch: tuple[BatchItem, ...]) -> dict[int, int | tuple[int, ...]]:
         if self.prefix_cache is None:
             return self._execute_batch(batch)
         results = self._with_eviction(self._execute_batch, batch)
@@ -98,10 +112,13 @@ class TorchRunner:
                 self.prefix_cache.commit(item.request_id, end, item.sample, precision)
         return results
 
-    def _forward_batch(self, batch, sources, slots):
+    def _forward_batch(self, batch, sources, slots, replays):
         if len(batch) == 1:
             item = batch[0]
             tokens = torch.tensor(item.token_ids, device=self.device)
+            if item.verifies_draft:
+                hidden, state = self.model(tokens, item.position, sources[0], gdn_slot=slots[0], replays=replays)
+                return self.model.lm_head(hidden), [state]
             hidden, state = self.model(tokens, item.position, sources[0], gdn_slot=slots[0])
             logits = (self.model.lm_head(hidden[-1]),) if item.sample else ()
             return logits, [state]
@@ -112,9 +129,11 @@ class TorchRunner:
             ids.extend(item.token_ids)
             spans.append(slice(start, len(ids)))
             positions.extend(range(item.position, item.position + len(item.token_ids)))
-            if item.sample:
+            if item.verifies_draft:
+                sample_rows.extend(range(start, len(ids)))
+            elif item.sample:
                 sample_rows.append(len(ids) - 1)
-        packed = PackedBatch(torch.tensor(positions, device=self.device), spans, sources, slots)
+        packed = PackedBatch(torch.tensor(positions, device=self.device), spans, sources, slots, replays)
         hidden, states = self.model(torch.tensor(ids, device=self.device), packed=packed)
         if not sample_rows:
             return (), states
@@ -125,15 +144,23 @@ class TorchRunner:
             hidden = hidden.index_select(0, torch.tensor(sample_rows, device=self.device))
         return self.model.lm_head(hidden), states
 
-    def _execute_batch(self, batch: tuple[BatchItem, ...]) -> dict[int, int]:
+    def _execute_batch(self, batch: tuple[BatchItem, ...]) -> dict[int, int | tuple[int, ...]]:
         if not batch:
             return {}
         results = {}
         updates = {}
         sources, slots = [], []
         rngs = {}
+        replays = None
         with ExitStack() as reservations:
-            for item in batch:
+            for index, item in enumerate(batch):
+                if item.verifies_draft:
+                    if (item.phase is not Phase.DECODE or not item.sample or not item.sampling_params.greedy
+                            or item.position < 1 or len(item.token_ids) < 2):
+                        raise ValueError("verification requires a live greedy decode request")
+                    if replays is None:
+                        replays = [None] * len(batch)
+                    replays[index] = []
                 if item.request_id in rngs:
                     raise ValueError(f"duplicate request {item.request_id} in batch")
                 position, states, rng = self._requests.get(item.request_id, (0, (), None))
@@ -148,11 +175,26 @@ class TorchRunner:
                 sources.append(states)
                 rngs[item.request_id] = rng
 
-            logits, next_states = self._forward_batch(batch, sources, slots)
-            rows = iter(logits)
-            for item, state in zip(batch, next_states):
+            logits, next_states = self._forward_batch(batch, sources, slots, replays)
+            row = 0
+            for index, (item, state) in enumerate(zip(batch, next_states)):
                 rng = rngs[item.request_id]
-                if item.sample:
+                count = len(item.token_ids)
+                if item.verifies_draft:
+                    confirmed = verify_greedy(item, logits[row:row + count, :self._vocab_size])
+                    row += count
+                    if len(confirmed) < count:
+                        count = len(confirmed)
+                        end = item.position + count
+                        for replay in replays[index]:
+                            replay.restore(count)
+                        if self.paged_kv is not None:
+                            self.paged_kv.trim(item.request_id, end)
+                        else:
+                            state = tuple(AttentionState(s.keys[:, :end], s.values[:, :end])
+                                          if isinstance(s, AttentionState) else s for s in state)
+                    results[item.request_id] = confirmed
+                elif item.sample:
                     params = item.sampling_params
                     if not params.greedy:
                         # Commit RNG progress with cache progress only after the batch succeeds.
@@ -164,8 +206,9 @@ class TorchRunner:
                                 rng.manual_seed(params.seed)
                         else:
                             rng = rng.clone_state()
-                    results[item.request_id] = Sampler.sample(next(rows)[:self._vocab_size], params, generator=rng)
-                updates[item.request_id] = item.position + len(item.token_ids), state, rng
+                    results[item.request_id] = Sampler.sample(logits[row][:self._vocab_size], params, generator=rng)
+                    row += 1
+                updates[item.request_id] = item.position + count, state, rng
             self._requests.update(updates)
         return results
 
