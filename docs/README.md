@@ -8,6 +8,7 @@
 | [Chunked Prefill](engine/chunked-prefill.md) | 每轮切多少 token？切块怎样影响已有请求的输出间隔和新请求的首 token 等待？ |
 | [Greedy Speculative Decoding](engine/speculative-decoding.md) | 为什么验证三个草稿可以交付四个 token？拒绝后 KV 和 GDN 怎样回到同一位置？ |
 | [Native MTP](engine/native-mtp.md) | 位置 p 的 hidden 配哪一个 token？猜错后怎样恢复草稿层的 KV？ |
+| [DFlash2 Block Drafting](engine/dflash2.md) | 多个 MASK 怎样并行得到候选？部分拒绝后下一块读哪些目标层特征？ |
 | [DecoderLayer、full attention 与 GDN](models/model-forward.md) | 一个 token 经过哪些运算？追加 KV 要搬多少字节？KV 和 GDN 的跨块状态各用什么精度？ |
 | [Paged KV Cache 的分配与模型读写](cache/block-pool.md) | 模型如何用非连续块读写同一请求的 K/V？一批请求失败后怎样恢复块表？ |
 | [GDN State Pool](cache/gdn-state-pool.md) | 两条请求怎样共享一组槽位？复用时为什么可以保留旧字节？同批失败后怎样重试？ |

@@ -285,10 +285,10 @@ class QwenText(nn.Module):
 
     def forward(self, tokens: Tensor, position: int = 0,
                 states: tuple[LayerState, ...] = (), *,
-                gdn_slot: GDNSlot | None = None, packed: PackedBatch | None = None, replays=None):
+                gdn_slot: GDNSlot | None = None, packed: PackedBatch | None = None, replays=None, captured=None):
         """Return hidden rows and updated state for the input sequence or packed requests."""
         if packed is not None:
-            return self._forward_packed(tokens, packed)
+            return self._forward_packed(tokens, packed, captured)
         x = self.embed_tokens(tokens)
         positions = torch.arange(position, position + len(tokens), device=x.device)
         next_states = []
@@ -297,10 +297,12 @@ class QwenText(nn.Module):
             x, state = layer(x, positions, states[index] if states else None, output, replays=replays)
             if gdn_slot is not None and layer.layer_type == "linear_attention":
                 gdn_slot[index] = state
+            if captured is not None and index in captured:
+                captured[index] = x
             next_states.append(state)
         return self.norm(x), tuple(next_states)
 
-    def _forward_packed(self, tokens: Tensor, packed: PackedBatch):
+    def _forward_packed(self, tokens: Tensor, packed: PackedBatch, captured=None):
         """Project all token rows together. Recurrent and attention reads stay inside each span."""
         x = self.embed_tokens(tokens)
         next_states = [[] for _ in packed.spans]
@@ -308,6 +310,8 @@ class QwenText(nn.Module):
             sources = [state[index] if state else None for state in packed.sources]
             outputs = [slot[index] for slot in packed.slots] if layer.layer_type == "linear_attention" else None
             x, saved = layer(x, packed.positions, sources, outputs, spans=packed.spans, replays=packed.replays)
+            if captured is not None and index in captured:
+                captured[index] = x
             for row, state in enumerate(saved):
                 if outputs is not None:
                     packed.slots[row][index] = state

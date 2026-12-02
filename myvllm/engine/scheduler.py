@@ -38,6 +38,7 @@ class Request:
     service_order: int = 0
     history: NgramHistory | None = None
     uses_mtp: bool = False
+    uses_dflash: bool = False
 
 
 @dataclass(frozen=True)
@@ -54,6 +55,12 @@ class BatchItem:
     mtp_limit: int = 0
     next_prompt_token: int | None = None
     remaining: int = 0
+    uses_dflash: bool = False
+    dflash_limit: int = 0
+
+    @property
+    def draft_limit(self) -> int:
+        return self.mtp_limit or self.dflash_limit
 
 
 def _admissible(waiting: Iterable[Request], available_blocks: int | None) -> Iterable[Request]:
@@ -80,14 +87,16 @@ def plan_batch(running: Iterable[Request], waiting: Iterable[Request], token_bud
         limit = 0
         remaining = request.max_new_tokens - request.generated
         uses_mtp = request.uses_mtp and remaining > 1
+        uses_dflash = request.uses_dflash and remaining > 1
+        learned_draft = uses_mtp or uses_dflash
         next_prompt_token = None
         if phase == Phase.PREFILL:
-            if start == 0 and prepare_prefill is not None:
+            if start == 0 and prepare_prefill is not None and not uses_dflash:
                 prepare = prepare_mtp_prefill if uses_mtp else prepare_prefill
                 start = prepare(request.request_id, request.prompt)
             length = token_budget if prefill_chunk_size is None else min(token_budget, prefill_chunk_size)
             end = start + length
-            if checkpoint_interval:
+            if checkpoint_interval and not uses_dflash:
                 boundary = (start // checkpoint_interval + 1) * checkpoint_interval
                 end = min(end, boundary)
             tokens = request.prompt[start:end]
@@ -97,7 +106,7 @@ def plan_batch(running: Iterable[Request], waiting: Iterable[Request], token_bud
         else:
             assert request.last_token is not None
             tokens = (request.last_token,)
-            if request.history is not None or uses_mtp:
+            if request.history is not None or learned_draft:
                 limit = min(draft_tokens, token_budget - 1, remaining - 1)
                 if kv_capacity is not None:
                     limit = min(limit, kv_capacity.num_blocks * kv_capacity.block_size - start - 1)
@@ -108,8 +117,9 @@ def plan_batch(running: Iterable[Request], waiting: Iterable[Request], token_bud
         batch.append(BatchItem(request.request_id, phase, start, tokens, sample, request.sampling_params,
                                eos_ids=eos_ids, verifies_draft=phase is Phase.DECODE and len(tokens) > 1,
                                uses_mtp=uses_mtp, mtp_limit=limit if uses_mtp else 0,
-                               next_prompt_token=next_prompt_token, remaining=remaining if uses_mtp else 0))
-        token_budget -= len(tokens) + (limit if uses_mtp else 0)
+                               uses_dflash=uses_dflash, dflash_limit=limit if uses_dflash else 0,
+                               next_prompt_token=next_prompt_token, remaining=remaining if learned_draft else 0))
+        token_budget -= len(tokens) + (limit if learned_draft else 0)
         if token_budget == 0:
             break
     return tuple(batch)

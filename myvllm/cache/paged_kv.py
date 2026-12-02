@@ -20,7 +20,8 @@ def _cache_layers(model):
         yield from model.mtp.layers
 
 
-def cache_block_count(model: "QwenText", block_size: int, token_limit: int | None) -> int:
+def cache_block_count(model: "QwenText", block_size: int, token_limit: int | None, *,
+                      draft_bytes_per_token: int = 0) -> int:
     """Bound auto capacity by free memory and the caller's working set."""
     bytes_per_token = 0
     for layer in _cache_layers(model):
@@ -43,7 +44,7 @@ def cache_block_count(model: "QwenText", block_size: int, token_limit: int | Non
             budget = min(budget, 256 << 20)
     if bytes_per_token == 0:
         raise ValueError("paged KV requires at least one full attention layer")
-    capacity = budget // (bytes_per_token * block_size)
+    capacity = budget // ((bytes_per_token + draft_bytes_per_token) * block_size)
     if token_limit is not None:
         capacity = min(capacity, (token_limit + block_size - 1) // block_size)
     if capacity < 1:

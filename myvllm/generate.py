@@ -20,7 +20,8 @@ def main():
     parser.add_argument("prompt", help="raw text completion prompt")
     parser.add_argument("--max-new-tokens", type=int, default=2)
     parser.add_argument("--token-budget", type=int, default=64)
-    parser.add_argument("--draft-method", choices=("ngram", "mtp"), default="ngram")
+    parser.add_argument("--draft-method", choices=("ngram", "mtp", "dflash2"), default="ngram")
+    parser.add_argument("--draft-model", type=Path, help="local DFlash2 checkpoint directory")
     parser.add_argument("--draft-tokens", type=int, default=0, help="maximum draft length for greedy decode")
     parser.add_argument("--prompt-lookup-min", type=int, help="shortest token suffix to match (default range: 2–5)")
     parser.add_argument("--prompt-lookup-max", type=int, help="longest token suffix to match (one bound fixes n)")
@@ -38,6 +39,10 @@ def main():
         parser.error("--max-new-tokens and --token-budget must be positive")
     if args.draft_tokens < 0:
         parser.error("--draft-tokens must be non-negative")
+    if args.draft_method == "dflash2" and args.draft_tokens and args.draft_model is None:
+        parser.error("DFlash2 requires --draft-model")
+    if args.draft_model is not None and args.draft_method != "dflash2":
+        parser.error("--draft-model requires --draft-method dflash2")
     if args.prefill_chunk_size is not None and args.prefill_chunk_size < 1:
         parser.error("--prefill-chunk-size must be positive")
     if (args.block_size is not None and args.block_size < 1) or (args.kv_blocks is not None and args.kv_blocks < 1):
@@ -68,7 +73,11 @@ def main():
     eos_ids = [eos] if isinstance(eos, int) else eos or []
     max_positions = len(tokens) + args.max_new_tokens - 1
     model = load_text_model(args.model, device=device, load_mtp=args.draft_method == "mtp" and args.draft_tokens > 0)
-    runner = TorchRunner(model, tokenizer_vocab_size=len(tokenizer),
+    drafter = None
+    if args.draft_method == "dflash2" and args.draft_tokens:
+        from .models.dflash2 import load_dflash2
+        drafter = load_dflash2(args.draft_model, model)
+    runner = TorchRunner(model, tokenizer_vocab_size=len(tokenizer), dflash2=drafter,
                          kv_cache=args.kv_cache, kv_blocks=args.kv_blocks, block_size=args.block_size,
                          max_cache_tokens=max_positions if args.kv_cache == "paged" else None)
     engine = Engine(runner, token_budget=args.token_budget, eos_ids=eos_ids,

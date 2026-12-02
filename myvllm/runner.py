@@ -30,10 +30,12 @@ class TorchRunner:
     def __init__(self, model: QwenText, *, tokenizer_vocab_size: int | None = None,
                  kv_cache: str = "paged", kv_blocks: int | None = None,
                  block_size: int | None = None, max_cache_tokens: int | None = None,
-                 prefix_cache_entries: int = 0, prefix_interval: int | None = None):
+                 prefix_cache_entries: int = 0, prefix_interval: int | None = None, dflash2=None):
         self.model = model
         self.supports_mtp = getattr(model, "mtp", None) is not None
         self._mtp_states = {}
+        self.dflash2 = dflash2
+        self._draft_contexts = {}
         self._vocab_size = model.lm_head.out_features if tokenizer_vocab_size is None else tokenizer_vocab_size
         if not 1 <= self._vocab_size <= model.lm_head.out_features:
             raise ValueError("tokenizer vocabulary must fit the model output head")
@@ -50,7 +52,8 @@ class TorchRunner:
             if max_cache_tokens is not None and (type(max_cache_tokens) is not int or max_cache_tokens < 1):
                 raise ValueError("max_cache_tokens must be a positive integer")
             if kv_blocks is None:
-                kv_blocks = cache_block_count(model, block_size, max_cache_tokens)
+                draft_bytes = dflash2.cache_budget_per_token() if dflash2 is not None else 0
+                kv_blocks = cache_block_count(model, block_size, max_cache_tokens, draft_bytes_per_token=draft_bytes)
             self.kv_capacity = KVCapacity(kv_blocks, block_size)
             self.paged_kv = PagedKVCache(model, num_blocks=kv_blocks, block_size=block_size)
         elif kv_blocks is not None or block_size is not None or max_cache_tokens is not None:
@@ -113,7 +116,7 @@ class TorchRunner:
         results = self._with_eviction(self._execute_batch, batch)
         precision = self._precision()
         for item in batch:
-            if item.phase == Phase.PREFILL:
+            if item.phase == Phase.PREFILL and not item.uses_dflash:
                 end = item.position + len(item.token_ids)
                 successor = None
                 if item.uses_mtp:
@@ -121,16 +124,16 @@ class TorchRunner:
                 self.prefix_cache.commit(item.request_id, end, item.sample, precision, successor)
         return results
 
-    def _forward_batch(self, batch, sources, slots, replays, mtp_rows):
+    def _forward_batch(self, batch, sources, slots, replays, mtp_rows, captured):
         if len(batch) == 1:
             item = batch[0]
             tokens = torch.tensor(item.token_ids, device=self.device)
             if item.verifies_draft:
-                hidden, state = self.model(tokens, item.position, sources[0], gdn_slot=slots[0], replays=replays)
+                hidden, state = self.model(tokens, item.position, sources[0], gdn_slot=slots[0], replays=replays, captured=captured)
                 if mtp_rows is not None:
                     mtp_rows.append(hidden)
                 return self.model.lm_head(hidden), [state]
-            hidden, state = self.model(tokens, item.position, sources[0], gdn_slot=slots[0])
+            hidden, state = self.model(tokens, item.position, sources[0], gdn_slot=slots[0], captured=captured)
             if mtp_rows is not None:
                 mtp_rows.append(hidden)
             logits = (self.model.lm_head(hidden[-1]),) if item.sample else ()
@@ -147,7 +150,7 @@ class TorchRunner:
             elif item.sample:
                 sample_rows.append(len(ids) - 1)
         packed = PackedBatch(torch.tensor(positions, device=self.device), spans, sources, slots, replays)
-        hidden, states = self.model(torch.tensor(ids, device=self.device), packed=packed)
+        hidden, states = self.model(torch.tensor(ids, device=self.device), packed=packed, captured=captured)
         if mtp_rows is not None:
             mtp_rows.extend(hidden[span] for span in spans)
         if not sample_rows:
@@ -168,7 +171,11 @@ class TorchRunner:
         rngs = {}
         replays = None
         mtp_rows = [] if any(item.uses_mtp for item in batch) else None
-        expanded = list(batch) if mtp_rows is not None else batch
+        captured = None
+        if self.dflash2 is not None and any(item.uses_dflash for item in batch):
+            captured = dict.fromkeys(self.dflash2.target_layer_ids)
+        draft_updates = {}
+        expanded = list(batch) if mtp_rows is not None or captured is not None else batch
         mtp_views = {}
         mtp_updates = {}
         with ExitStack() as reservations:
@@ -178,7 +185,7 @@ class TorchRunner:
                 position, states, rng = self._requests.get(item.request_id, (0, (), None))
                 if position != item.position:
                     raise ValueError(f"cache position mismatch for request {item.request_id}")
-                reserved = len(item.token_ids) + item.mtp_limit
+                reserved = len(item.token_ids) + item.draft_limit
                 if self.paged_kv is not None:
                     if self.prefix_cache is not None:
                         self.prefix_cache.make_room(position, reserved)
@@ -189,11 +196,15 @@ class TorchRunner:
                     if self.paged_kv is not None:
                         cache, states = states[-1], states[:-1]
                     mtp_views[item.request_id] = cache
-                    if item.mtp_limit:
+                if item.draft_limit:
+                    if item.uses_mtp:
                         drafts = self.model.mtp.propose(self.model, previous, cache, position, item.mtp_limit,
                                                         self._vocab_size)
-                        item = replace(item, token_ids=item.token_ids + drafts, verifies_draft=True)
-                        expanded[index] = item
+                    else:
+                        drafts = self.dflash2.propose(self.model, self._draft_contexts[item.request_id], position,
+                                                      item.token_ids[0], item.dflash_limit, self._vocab_size)
+                    item = replace(item, token_ids=item.token_ids + drafts, verifies_draft=True)
+                    expanded[index] = item
                 if item.verifies_draft:
                     if (item.phase is not Phase.DECODE or not item.sample or not item.sampling_params.greedy
                             or item.position < 1 or len(item.token_ids) < 2):
@@ -205,7 +216,8 @@ class TorchRunner:
                 sources.append(states)
                 rngs[item.request_id] = rng
 
-            logits, next_states = self._forward_batch(expanded, sources, slots, replays, mtp_rows)
+            logits, next_states = self._forward_batch(expanded, sources, slots, replays, mtp_rows, captured)
+            packed_start = 0
             row = 0
             for index, (item, state) in enumerate(zip(expanded, next_states)):
                 rng = rngs[item.request_id]
@@ -242,9 +254,19 @@ class TorchRunner:
                     draft_state = self._advance_mtp(item, count, results.get(item.request_id), mtp_rows[index],
                                                     mtp_views[item.request_id])
                     mtp_updates[item.request_id] = draft_state
+                if item.uses_dflash:
+                    result = results.get(item.request_id)
+                    produced = len(result) if isinstance(result, tuple) else int(result is not None)
+                    last = result[-1] if isinstance(result, tuple) else result
+                    if item.remaining - produced > 1 and last not in item.eos_ids:
+                        span = slice(packed_start, packed_start + count)
+                        draft_updates[item.request_id] = self.dflash2.extend_context(
+                            captured, span, item.position, self._draft_contexts.get(item.request_id))
+                packed_start += len(item.token_ids)
                 updates[item.request_id] = item.position + count, state, rng
             self._requests.update(updates)
             self._mtp_states.update(mtp_updates)
+            self._draft_contexts.update(draft_updates)
         return results
 
     def _advance_mtp(self, item, count, result, hidden, cache):
@@ -265,6 +287,7 @@ class TorchRunner:
         return self.model.mtp.extend(hidden[:count], embedding, item.position, cache, predict=predict)
 
     def release(self, request_id: int) -> None:
+        self._draft_contexts.pop(request_id, None)
         self._mtp_states.pop(request_id, None)
         self._requests.pop(request_id, None)
         if self.prefix_cache is not None:

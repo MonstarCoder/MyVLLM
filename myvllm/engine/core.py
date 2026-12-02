@@ -35,11 +35,16 @@ class Engine:
             raise ValueError("prefill_chunk_size must be a positive integer")
         if type(draft_tokens) is not int or draft_tokens < 0:
             raise ValueError("draft_tokens must be a non-negative integer")
-        if draft_method not in ("ngram", "mtp"):
-            raise ValueError("draft_method must be ngram or mtp")
+        if draft_method not in ("ngram", "mtp", "dflash2"):
+            raise ValueError("draft_method must be ngram, mtp or dflash2")
         self._mtp = draft_method == "mtp" and draft_tokens > 0
         if self._mtp and not getattr(runner, "supports_mtp", False):
             raise ValueError("MTP requires a runner with native MTP weights")
+        self._dflash = draft_method == "dflash2" and draft_tokens > 0
+        if self._dflash:
+            drafter = getattr(runner, "dflash2", None)
+            if drafter is None or draft_tokens >= drafter.block_size:
+                raise ValueError("DFlash2 needs a draft checkpoint and draft_tokens below its block size")
         self._lookup_bounds = lookup_bounds(prompt_lookup_min, prompt_lookup_max)
         self._draft_tokens = draft_tokens
         self._prefill_chunk_size = prefill_chunk_size
@@ -68,12 +73,12 @@ class Engine:
         claim = self._kv_capacity.claim(positions) if self._kv_capacity else 0
         history = None
         can_draft = self._draft_tokens > 0 and self._token_budget > 1 and sampling_params.greedy and max_new_tokens > 2
-        if can_draft and not self._mtp:
+        if can_draft and not (self._mtp or self._dflash):
             history = NgramHistory(tokens, *self._lookup_bounds)
         self._waiting[request_id] = Request(
             request_id, tokens, max_new_tokens, sampling_params=sampling_params, kv_claim=claim,
             service_order=next(self._service_order),
-            history=history, uses_mtp=can_draft and self._mtp,
+            history=history, uses_mtp=can_draft and self._mtp, uses_dflash=can_draft and self._dflash,
         )
         return request_id
 
@@ -112,8 +117,8 @@ class Engine:
                 continue
             expected_count += 1
             result = sampled.get(item.request_id)
-            if item.verifies_draft or item.mtp_limit:
-                if (not isinstance(result, tuple) or not 1 <= len(result) <= len(item.token_ids) + item.mtp_limit
+            if item.verifies_draft or item.draft_limit:
+                if (not isinstance(result, tuple) or not 1 <= len(result) <= len(item.token_ids) + item.draft_limit
                         or (item.verifies_draft and result[:-1] != item.token_ids[1:len(result)])
                         or any(type(token) is not int or token < 0 for token in result)
                         or any(token in self._eos_ids for token in result[:-1])):
