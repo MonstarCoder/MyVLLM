@@ -56,10 +56,11 @@ class PrefixCacheTest(TinyModelTestCase):
         first_block, = runner.paged_kv.pool.block_table(a)
         first_slot = runner.gdn_pool._active[a]
         b = engine.add_request([1, 2, 8, 9, 7], max_new_tokens=1)
-        def check_source(model, args):
-            if args[0].tolist() == [8, 9]:
-                self.assertIs(args[2][0], first_slot[0])
-        with self.model.register_forward_pre_hook(check_source):
+        def check_source(model, args, kwargs):
+            packed = kwargs["packed"]
+            self.assertEqual(args[0][packed.spans[1]].tolist(), [8, 9])
+            self.assertIs(packed.sources[1][0], first_slot[0])
+        with self.model.register_forward_pre_hook(check_source, with_kwargs=True):
             self.assertEqual(engine.step(), [])  # Both fork, then replace the old checkpoint.
         self.assertEqual(runner.paged_kv.pool.block_table(b)[0], first_block)
         self.assertNotEqual(runner.paged_kv.pool.block_table(a)[1], runner.paged_kv.pool.block_table(b)[1])

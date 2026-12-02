@@ -56,7 +56,7 @@ class GenerationTest(TinyModelTestCase):
         engine = Engine(runner, token_budget=2, eos_ids=[6])
         for params in (SamplingParams(), SamplingParams(temperature=1, seed=7)):
             engine.add_request([4], max_new_tokens=3, sampling_params=params)
-        with patch.object(self.model.lm_head, "forward", return_value=logits):
+        with patch.object(self.model.lm_head, "forward", return_value=logits.expand(2, -1)):
             events = engine.step()
         self.assertEqual([(e.token_id, e.finished) for e in events], [(6, True), (6, True)])
         self.assertFalse(engine.has_requests)

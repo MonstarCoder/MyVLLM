@@ -4,6 +4,7 @@
 |---|---|
 | [架构与模块边界](engine/architecture.md) | 从 CLI 加载 checkpoint 到输出文本经过哪些调用？哪些对象只创建一次，哪些状态按请求释放？ |
 | [逐步运行一次推理循环](engine/engine-step.md) | 为什么一个三 token 的 prompt 可以执行两轮却只产生一个输出？多请求怎样共享预算、提交状态和重试？ |
+| [Continuous Batching](engine/continuous-batching.md) | decode 与新到达的 prefill 怎样共享一轮预算和一次模型 forward？ |
 | [DecoderLayer、full attention 与 GDN](models/model-forward.md) | 一个 token 经过哪些运算？追加 KV 要搬多少字节？KV 和 GDN 的跨块状态各用什么精度？ |
 | [Paged KV Cache 的分配与模型读写](cache/block-pool.md) | 模型如何用非连续块读写同一请求的 K/V？一批请求失败后怎样恢复块表？ |
 | [GDN State Pool](cache/gdn-state-pool.md) | 两条请求怎样共享一组槽位？复用时为什么可以保留旧字节？同批失败后怎样重试？ |

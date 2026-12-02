@@ -1,6 +1,6 @@
 # 从 DecoderLayer 到下一轮的缓存
 
-用同一个两层模型跟踪三个 token。先把 ID `[7, 13]` 作为 prefill 送入模型，再固定 ID `5` 为 decode 输入。这样可以直接将分块结果与一次送入 `[7, 13, 5]` 的结果比较。示例沿用测试的小尺寸配置，第一层为 Gated DeltaNet（GDN），第二层为 full attention。真实 checkpoint 从 `text_config.layer_types` 逐层选择对应计算。每次 forward 处理一条无 padding 序列的连续片段。[模型结构](../../myvllm/models/qwen_text.py) · [测试配置](../../tests/integration/tiny_model.py)
+用同一个两层模型跟踪三个 token。先把 ID `[7, 13]` 作为 prefill 送入模型，再固定 ID `5` 为 decode 输入。这样可以直接将分块结果与一次送入 `[7, 13, 5]` 的结果比较。示例沿用测试的小尺寸配置，第一层为 Gated DeltaNet（GDN），第二层为 full attention。真实 checkpoint 从 `text_config.layer_types` 逐层选择对应计算。本例沿单请求 forward 处理一段连续输入。多请求走[无 padding 的打包路径](../engine/continuous-batching.md)。[模型结构](../../myvllm/models/qwen_text.py) · [测试配置](../../tests/integration/tiny_model.py)
 
 ## 一层 DecoderLayer 怎样改变 hidden states
 

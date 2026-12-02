@@ -58,7 +58,7 @@ python -m unittest discover -s tests -p test_block_pool.py -v
 
 **CUDA 路径。** 每层 K 和 V 的形状都是 `[block 数, block size, KV heads, head_dim]`。每个请求有一份设备上的 int32 block table，跨块时只传新增块号。表的容量按需成倍扩展，只有扩容才搬移已有的块号。每个 chunk 为所有层准备一次追加前的有效长度。每层把新 Q/K/V、持久 KV、块表和长度交给 `flash_attn_with_kvcache`。一次 API 调用完成新 K/V 的原位写入和按块读取，直接处理 GQA 及 causal attention。多 token chunk 采用右下对齐的 causal mask，比如已有 4 个 token，本轮两个 query 分别能看到逻辑位置 0–4 和 0–5。[FlashAttention-2 接口](https://github.com/Dao-AILab/flash-attention/blob/v2.8.3/flash_attn/flash_attn_interface.py#L1444-L1518)
 
-vLLM V1 的 FlashAttention 后端同样将物理 KV、块表和长度直接交给 attention。在 v0.10.2 中，写入由独立的 cache 操作完成，MyVLLM 的单请求 forward 采用 FlashAttention-2 的合并入口。多个请求目前仍在 runner 内依次执行。[vLLM V1 后端](https://github.com/vllm-project/vllm/blob/v0.10.2/vllm/v1/attention/backends/flash_attn.py#L445-L501)
+vLLM V1 的 FlashAttention 后端同样将物理 KV、块表和长度直接交给 attention。在 v0.10.2 中，写入由独立的 cache 操作完成，MyVLLM 的单请求 forward 采用 FlashAttention-2 的合并入口。多请求共用投影，分页 attention 按请求切片读取各自的块表。[vLLM V1 后端](https://github.com/vllm-project/vllm/blob/v0.10.2/vllm/v1/attention/backends/flash_attn.py#L445-L501)
 
 **CPU 数值路径。** 相邻物理块合并为一个连续区间，新增 K/V 按区间直接写入。首次 prefill 已有新 K/V 投影可直接计算 causal attention。单 token decode 的历史和新槽若物理相邻，一次 attention 即可读取整个区间；同一 KV head 的多个 query head 共用这段 K/V。物理块被其他请求隔开时，各区间分别计算 attention。若两个区间的 softmax 分母分别为 `Z₁`、`Z₂`，整体输出就是两段归一化输出按 `Z₁/(Z₁+Z₂)`、`Z₂/(Z₁+Z₂)` 加权之和。代码用 kernel 返回的 log-sum-exp 在 FP32 中合并，避免还原大指数。多 token 续写只对本轮新 token 做 causal attention，整个历史对每个新 query 都可见。固定 BF16 权重和投影使用相同 dtype；CPU autocast 对照时，读出的区间按 query dtype 计算。[分段计算与合并](../../myvllm/cache/paged_kv.py)
 

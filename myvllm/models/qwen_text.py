@@ -1,4 +1,4 @@
-"""Eager text-only Qwen3.8. One unpadded sequence per forward call."""
+"""Eager text-only Qwen3.8. Unpadded single-sequence and packed inference."""
 from dataclasses import dataclass
 
 import torch
@@ -16,6 +16,14 @@ class AttentionState:
 
 
 LayerState = AttentionState | DeltaState | CPUPageView | CUDAPageView | None
+
+
+@dataclass
+class PackedBatch:
+    positions: Tensor
+    spans: list[slice]
+    sources: list[tuple[LayerState, ...]]
+    slots: list[GDNSlot]
 
 
 def normalize(x: Tensor, eps: float) -> Tensor:
@@ -62,13 +70,16 @@ class GatedAttention(nn.Module):
         return torch.cat((first * cos - second * sin, second * cos + first * sin,
                           x[..., self.rotary_dim:]), dim=-1)
 
-    def forward(self, x, positions, state):
+    def _project(self, x, positions):
         length = x.shape[0]
         q, gate = self.q_proj(x).reshape(length, -1, 2 * self.head_dim).chunk(2, dim=-1)
         k = self.k_proj(x).reshape(length, -1, self.head_dim)
         v = self.v_proj(x).reshape(length, -1, self.head_dim)
         q = self.rotate(self.q_norm(q), positions)
         k = self.rotate(self.k_norm(k), positions)
+        return q, k, v, gate
+
+    def _attend(self, q, k, v, positions, state):
         if isinstance(state, (CPUPageView, CUDAPageView)):
             context = state.attend(q, k, v)
             next_state = None  # The runner owns the persistent layer buffers.
@@ -81,11 +92,26 @@ class GatedAttention(nn.Module):
             keys = k.repeat_interleave(self.groups, dim=0)
             values = v.repeat_interleave(self.groups, dim=0)
             scores = (q @ keys.transpose(-1, -2)) * self.head_dim ** -0.5
-            future = torch.arange(k.shape[1], device=x.device) > positions[:, None]
+            future = torch.arange(k.shape[1], device=q.device) > positions[:, None]
             weights = scores.masked_fill(future, -torch.inf).softmax(dim=-1, dtype=torch.float32)
             context = (weights.to(v.dtype) @ values).transpose(0, 1)
-        output = self.o_proj((context * gate.sigmoid()).reshape(length, -1))
-        return output, next_state
+        return context, next_state
+
+    def forward(self, x, positions, state, *, spans=None):
+        q, k, v, gate = self._project(x, positions)
+        if spans is None:
+            context, next_state = self._attend(q, k, v, positions, state)
+        else:
+            contexts, next_state = [], []
+            for span, source in zip(spans, state):
+                part, saved = self._attend(q[span], k[span], v[span], positions[span], source)
+                if isinstance(saved, AttentionState) and source is None:
+                    # A cold contiguous slice otherwise keeps every peer's K/V alive.
+                    saved = AttentionState(saved.keys.clone(), saved.values.clone())
+                contexts.append(part)
+                next_state.append(saved)
+            context = torch.cat(contexts)
+        return self.o_proj((context * gate.sigmoid()).flatten(1)), next_state
 
 
 class DeltaNorm(nn.Module):
@@ -125,9 +151,8 @@ class GatedDeltaNet(nn.Module):
         heads = heads * torch.rsqrt(heads.square().sum(dim=-1, keepdim=True) + 1e-6)
         return heads.repeat_interleave(self.value_heads // self.key_heads, dim=1)
 
-    def forward(self, x, positions, state, output: DeltaState | None = None):
-        length = x.shape[0]
-        raw = self.in_proj_qkv(x).T
+    def _recur(self, raw, decay, beta, state, output):
+        length = raw.shape[1]
         width = self.conv1d.kernel_size[0] - 1
         history = raw.new_zeros(raw.shape[0], width) if state is None else state.history
         window = torch.cat((history, raw), dim=-1)
@@ -137,9 +162,6 @@ class GatedDeltaNet(nn.Module):
         q = self.unit_heads(q) * self.key_dim ** -0.5
         k = self.unit_heads(k)
         v = v.reshape(length, self.value_heads, self.value_dim).float()
-        decay = (-self.A_log.float().exp() *
-                 F.softplus(self.in_proj_a(x).float() + self.dt_bias.float())).exp()
-        beta = self.in_proj_b(x).sigmoid().float()
         dest = output.memory if output is not None else None
         if state is None:
             memory = dest.zero_() if dest is not None else v.new_zeros(
@@ -158,14 +180,29 @@ class GatedDeltaNet(nn.Module):
             correction = (v[i] - prediction) * beta[i, :, None]
             memory = torch.add(memory, key * correction[:, None, :], out=dest)
             outputs.append((memory * q[i, :, :, None]).sum(dim=1))
-        gate = self.in_proj_z(x).reshape(length, self.value_heads, self.value_dim)
-        out = self.norm(torch.stack(outputs).to(x.dtype), gate)
         tail = window[:, length:]
         if output is not None and output.history.dtype == tail.dtype:
             output.history.copy_(tail)
             next_state = output
         else:
             next_state = DeltaState(tail.contiguous(), memory)
+        return outputs, next_state
+
+    def forward(self, x, positions, state, output=None, *, spans=None):
+        raw = self.in_proj_qkv(x).T
+        decay = (-self.A_log.float().exp() *
+                 F.softplus(self.in_proj_a(x).float() + self.dt_bias.float())).exp()
+        beta = self.in_proj_b(x).sigmoid().float()
+        if spans is None:
+            mixed, next_state = self._recur(raw, decay, beta, state, output)
+        else:
+            mixed, next_state = [], []
+            for span, source, dest in zip(spans, state, output):
+                part, saved = self._recur(raw[:, span], decay[span], beta[span], source, dest)
+                mixed.extend(part)
+                next_state.append(saved)
+        gate = self.in_proj_z(x).reshape(len(x), self.value_heads, self.value_dim)
+        out = self.norm(torch.stack(mixed).to(x.dtype), gate)
         return self.out_proj(out.flatten(1)), next_state
 
 
@@ -194,12 +231,12 @@ class DecoderLayer(nn.Module):
         self.post_attention_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
         self.mlp = MLP(cfg)
 
-    def forward(self, x, positions, state, output=None):
+    def forward(self, x, positions, state, output=None, *, spans=None):
         normed = self.input_layernorm(x)
         if self.layer_type == "full_attention":
-            update, new_state = self.self_attn(normed, positions, state)
+            update, new_state = self.self_attn(normed, positions, state, spans=spans)
         else:
-            update, new_state = self.linear_attn(normed, positions, state, output)
+            update, new_state = self.linear_attn(normed, positions, state, output, spans=spans)
         x = x + update
         return x + self.mlp(self.post_attention_layernorm(x)), new_state
 
@@ -216,8 +253,10 @@ class QwenText(nn.Module):
 
     def forward(self, tokens: Tensor, position: int = 0,
                 states: tuple[LayerState, ...] = (), *,
-                gdn_slot: GDNSlot | None = None) -> tuple[Tensor, tuple[LayerState, ...]]:
-        """Consume a contiguous chunk and return its hidden states plus a fresh cache."""
+                gdn_slot: GDNSlot | None = None, packed: PackedBatch | None = None):
+        """Return hidden rows and updated state for the input sequence or packed requests."""
+        if packed is not None:
+            return self._forward_packed(tokens, packed)
         x = self.embed_tokens(tokens)
         positions = torch.arange(position, position + len(tokens), device=x.device)
         next_states = []
@@ -228,3 +267,17 @@ class QwenText(nn.Module):
                 gdn_slot[index] = state
             next_states.append(state)
         return self.norm(x), tuple(next_states)
+
+    def _forward_packed(self, tokens: Tensor, packed: PackedBatch):
+        """Project all token rows together. Recurrent and attention reads stay inside each span."""
+        x = self.embed_tokens(tokens)
+        next_states = [[] for _ in packed.spans]
+        for index, layer in enumerate(self.layers):
+            sources = [state[index] if state else None for state in packed.sources]
+            outputs = [slot[index] for slot in packed.slots] if layer.layer_type == "linear_attention" else None
+            x, saved = layer(x, packed.positions, sources, outputs, spans=packed.spans)
+            for row, state in enumerate(saved):
+                if outputs is not None:
+                    packed.slots[row][index] = state
+                next_states[row].append(state)
+        return self.norm(x), [tuple(state) for state in next_states]

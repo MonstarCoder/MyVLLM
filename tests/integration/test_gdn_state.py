@@ -22,13 +22,18 @@ class GDNStateTest(TinyModelTestCase):
                     # immediately released by Engine on the final decode.
                     produced = []
 
-                    def record(model, args, result):
-                        produced.append((result[0], result[1][0]))
+                    def record(model, args, kwargs, result):
+                        if "packed" in kwargs:
+                            for span, states in zip(kwargs["packed"].spans, result[1]):
+                                produced.append((result[0][span], states[0]))
+                        else:
+                            produced.append((result[0], result[1][0]))
 
                     def step(*ids):
-                        with self.model.register_forward_hook(record):
+                        with self.model.register_forward_hook(record, with_kwargs=True):
                             events = engine.step()
                         self.assertEqual([event.request_id for event in events], list(ids))
+                        self.assertEqual(len(produced), len(events))
                         for event, (hidden, state) in zip(events, produced):
                             whole, reference = self.model(torch.tensor(contexts[event.request_id]))
                             torch.testing.assert_close(self.model.lm_head(hidden),

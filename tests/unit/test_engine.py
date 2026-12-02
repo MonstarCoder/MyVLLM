@@ -1,6 +1,7 @@
 import unittest
 
 from myvllm import Engine, Phase, TokenEvent
+from myvllm.engine.scheduler import Request, plan_batch
 
 
 class RecordingRunner:
@@ -36,8 +37,8 @@ class EngineTest(unittest.TestCase):
         second = engine.add_request([8], max_new_tokens=4)
         self.assertEqual(engine.step(), [TokenEvent(first, 8, False), TokenEvent(second, 9, True)])
         third = engine.add_request([1], max_new_tokens=1)
-        self.assertEqual(engine.step(), [TokenEvent(first, 9, True)])
-        self.assertEqual(engine.step(), [TokenEvent(third, 2, True)])
+        self.assertEqual(engine.step(), [TokenEvent(first, 9, True), TokenEvent(third, 2, True)])
+        self.assertEqual([item.phase for item in runner.batches[-1]], [Phase.DECODE, Phase.PREFILL])
         self.assertFalse(engine.has_requests)
 
     def test_only_finished_prompt_in_shared_batch_gets_a_token(self):
@@ -62,6 +63,31 @@ class EngineTest(unittest.TestCase):
         self.assertFalse(engine.cancel_request(partial))
         self.assertEqual(engine.step(), [TokenEvent(other, 10, True)])
         self.assertFalse(engine.has_requests)
+
+    def test_unserved_request_gets_next_turn_and_failed_step_keeps_order(self):
+        runner = RecordingRunner()
+        engine = Engine(runner, token_budget=1)
+        a = engine.add_request([1], max_new_tokens=4)
+        engine.step()
+        b = engine.add_request([8], max_new_tokens=1)
+        c = engine.add_request([4], max_new_tokens=1)
+        self.assertEqual(engine.step()[0].request_id, a)
+        from unittest.mock import patch
+        with patch.object(runner, "execute", return_value={}), self.assertRaises(ValueError):
+            engine.step()
+        self.assertEqual(engine.step()[0].request_id, b)
+        self.assertEqual(engine.step()[0].request_id, c)
+        self.assertEqual(engine.step()[0].request_id, a)
+
+    def test_full_pool_only_checks_waiting_head(self):
+        running = Request(1, (3,), 2, computed=1, last_token=4, kv_claim=1, service_order=2)
+
+        def waiting():
+            yield Request(2, (5,), 1, kv_claim=1, service_order=1)
+            self.fail("scheduler scanned beyond a blocked FIFO head")
+
+        batch = plan_batch([running], waiting(), 4, available_blocks=0)
+        self.assertEqual([(item.request_id, item.phase) for item in batch], [(1, Phase.DECODE)])
 
     def test_invalid_result_leaves_host_progress_unchanged(self):
         class BadFirstReply(RecordingRunner):

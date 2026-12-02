@@ -48,7 +48,7 @@ flowchart TD
 | 2 | 从位置 2 取出 5。现在整个 prompt 都进入了计算，末位置的 logits 可用于生成第一个新 token 6。 | computed=3，generated=1，last_token=6。 |
 | 3 | 请求进入 decode。输入是刚生成的 6，它的逻辑位置等于 computed，即 3。用这一位置的输出采样得到 7。 | computed=4，generated=2。达到输出上限，最后一个事件携带 finished=True，请求退出。 |
 
-[调度器](../../myvllm/engine/scheduler.py)从预算里扣除本轮实际送入模型的 token 数。一条请求用完预算时，同轮停止组批；若仍有余额，可继续接纳同阶段请求。[引擎](../../myvllm/engine/core.py)只在收到本轮执行结果后增加 computed。若在“分配预算”和“执行完成”两个地方各加一次，第二轮就会跳过位置 2。这也是将组批设计为只读操作的原因。
+[调度器](../../myvllm/engine/scheduler.py)从预算里扣除本轮实际送入模型的 token 数。一条请求用完预算时，同轮停止组批；若仍有余额，可继续接纳后续请求的 prefill 或 decode。[引擎](../../myvllm/engine/core.py)只在收到本轮执行结果后增加 computed。若在“分配预算”和“执行完成”两个地方各加一次，第二轮就会跳过位置 2。这也是将组批设计为只读操作的原因。
 
 ## 自己验证两种边界
 
@@ -59,7 +59,7 @@ flowchart TD
 
 ## 两条请求怎样共享预算并提交状态
 
-沿用上面的 TraceRunner。A 的 prompt 是 `[1, 2]`，B 的 prompt 是 `[3, 4]`，两条请求都只生成一个 token。每轮预算为 3，按到达顺序组批。以下示例可接在本页第一个代码块后运行。
+沿用上面的 TraceRunner。A 的 prompt 是 `[1, 2]`，B 的 prompt 是 `[3, 4]`，两条请求都只生成一个 token。每轮预算为 3，按初始到达顺序组批。以下示例可接在本页第一个代码块后运行。
 
 ```python
 engine = Engine(TraceRunner(), token_budget=3)

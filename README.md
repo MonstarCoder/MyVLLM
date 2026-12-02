@@ -13,7 +13,7 @@ MyVLLM 是面向 **Qwen3.8-27B 纯文本生成**的推理引擎，以 GPU 为主
 | 跟踪一次生成 | [生成入口](myvllm/generate.py) → [请求与调度](myvllm/engine/) → [模型执行](myvllm/runner.py) |
 | 阅读推理实现 | [模型与权重](myvllm/models/) · [KV 与 GDN 缓存](myvllm/cache/) · [采样](myvllm/sampling/) |
 | 验证结果 | [单元测试](tests/unit/) · [模型集成测试](tests/integration/) · [与 Transformers 对照](scripts/compare_cpu_logits.py) |
-| 测量性能 | [KV 与 GDN 基准](benchmarks/) |
+| 测量性能 | [推理与缓存基准](benchmarks/) |
 
 ## 功能清单
 
@@ -34,7 +34,7 @@ MyVLLM 是面向 **Qwen3.8-27B 纯文本生成**的推理引擎，以 GPU 为主
 
 ### 调度与执行
 
-- [ ] **Continuous Batching** — 活跃批次逐轮接纳新请求，完成的请求及时退出。回放长短请求交错到达的轨迹，核对输出、页数和槽位回收。
+- [x] **Continuous Batching** — 活跃批次逐轮接纳新请求，完成的请求及时退出。回放长短请求交错到达的轨迹，核对输出、页数和槽位回收。[混合批次与 27B 实测](docs/engine/continuous-batching.md)
 - [ ] **Chunked Prefill** — 按每轮 token 预算推进长 prompt，中间块跳过采样；验证不同切块位置的最终 logits，并观察插入 decode 后的 token 间隔。
 - [ ] **Speculative Decoding（greedy）** — 首版用请求历史中的 n-gram 提议后续 token，由 Qwen3.8 一次前向验证整段草稿。覆盖无草稿、全部接受、部分接受、首个即拒绝、EOS 和输出长度上限。逐 token 对照普通 greedy 解码，并验证 KV、GDN 的 conv state 与 recurrent state都恢复到已确认且实际执行过的 token 边界。
 - [ ] **Native MTP** — 加载 Qwen3.8-27B checkpoint 的 `mtp.*` 参数，使用目标模型的 hidden states和已选 token 生成候选。先对齐单步草稿 logits，再验证多步提议与拒绝后的续算。复用 greedy 验证与状态回滚路径。[官方权重索引](https://huggingface.co/Qwen/Qwen3.8-27B/blob/37561816e66b5b9153b1b64c10968c18c1e6f4a0/model.safetensors.index.json)

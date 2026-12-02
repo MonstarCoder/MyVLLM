@@ -54,7 +54,7 @@ class PagedKVTest(TinyModelTestCase):
         first = BatchItem(0, Phase.PREFILL, 0, (5,), False, params)
         peer = BatchItem(1, Phase.PREFILL, 0, (8, 9), True, params)
         # Request 0 will consume its tail and one new block. Request 1 then
-        # needs a fourth block, after request 0 has written KV and sampled.
+        # needs a fourth block, so the first reservation must roll back.
         more = BatchItem(0, Phase.PREFILL, 1, (6, 7), True, params)
         overflow = BatchItem(1, Phase.DECODE, 2, (3,), True, params)
         for runner in (paged, contiguous):
@@ -65,7 +65,7 @@ class PagedKVTest(TinyModelTestCase):
         self.assertEqual(pool.block_table(0), (0,))
         with self.assertRaises(IndexError):
             pool.slot_at(0, 1)
-        # Retry with different tokens, exercising overwrite of dirty tail slots.
+        # Retry with different tokens, exercising reuse of the rolled-back slots.
         retry = BatchItem(0, Phase.PREFILL, 1, (10, 11), True, params)
         self.assertEqual(paged.execute((retry,)), contiguous.execute((retry,)))
         for runner in (paged, contiguous):

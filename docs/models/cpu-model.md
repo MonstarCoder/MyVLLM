@@ -29,7 +29,7 @@ GDN 保存两部分。conv state 保存最近 `kernel_size - 1` 个原始投影�
 
 用 Python 装配这个后端时，文本生成使用 `TorchRunner(model, tokenizer_vocab_size=len(tokenizer))`，只处理模型 token ID 时可以省略词表大小，使用完整的输出行。
 
-`TorchRunner` 在一轮内依次执行请求，先收集全部新状态，再更新请求表。GDN 暂存新状态，Paged KV Cache 只写旧前缀之后的槽位。同批较晚的请求报错时，执行后端撤销块预留，较早的请求可以从原位置重试。中间 prefill 块保留状态并跳过输出投影，完整 prompt 的末位置和每次 decode 才投影到词表。得到的 logits 交给 [Sampler](../engine/sampling.md)，默认使用 greedy。Engine 判定 EOS 或达到输出上限时调用 release。[请求执行](../../myvllm/runner.py) · [请求结束](../../myvllm/engine/core.py)
+`TorchRunner` 在一轮内合并多条请求执行模型，收集各请求的新状态，再统一更新请求表。GDN 暂存新状态，Paged KV Cache 只写旧前缀之后的槽位。同批较晚的请求报错时，执行后端撤销块预留，较早的请求可以从原位置重试。中间 prefill 块保留状态并跳过输出投影，完整 prompt 的末位置和每次 decode 才投影到词表。得到的 logits 交给 [Sampler](../engine/sampling.md)，默认使用 greedy。Engine 判定 EOS 或达到输出上限时调用 release。[请求执行](../../myvllm/runner.py) · [请求结束](../../myvllm/engine/core.py)
 
 ## 复现生成与数值验证
 

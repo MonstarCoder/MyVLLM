@@ -6,9 +6,9 @@ import torch
 from myvllm.cache.prefix import PrefixCache
 from myvllm.cache.gdn_pool import GDNStatePool
 from myvllm.cache.paged_kv import PagedKVCache, cache_block_count
-from myvllm.models.qwen_text import LayerState, QwenText
+from myvllm.models.qwen_text import LayerState, PackedBatch, QwenText
 from myvllm.sampling.sampler import Sampler
-from myvllm.engine.scheduler import BatchItem, Phase
+from myvllm.engine.scheduler import BatchItem, KVCapacity, Phase
 
 
 class TorchRunner:
@@ -23,6 +23,7 @@ class TorchRunner:
         self.device = model.embed_tokens.weight.device
         if kv_cache not in ("paged", "contiguous"):
             raise ValueError("kv_cache must be paged or contiguous")
+        self.kv_capacity = None
         self.paged_kv = None
         if kv_cache == "paged":
             if block_size is None:
@@ -33,6 +34,7 @@ class TorchRunner:
                 raise ValueError("max_cache_tokens must be a positive integer")
             if kv_blocks is None:
                 kv_blocks = cache_block_count(model, block_size, max_cache_tokens)
+            self.kv_capacity = KVCapacity(kv_blocks, block_size)
             self.paged_kv = PagedKVCache(model, num_blocks=kv_blocks, block_size=block_size)
         elif kv_blocks is not None or block_size is not None or max_cache_tokens is not None:
             raise ValueError("KV pool options require paged KV cache")
@@ -96,12 +98,43 @@ class TorchRunner:
                 self.prefix_cache.commit(item.request_id, end, item.sample, precision)
         return results
 
+    def _forward_batch(self, batch, sources, slots):
+        if len(batch) == 1:
+            item = batch[0]
+            tokens = torch.tensor(item.token_ids, device=self.device)
+            hidden, state = self.model(tokens, item.position, sources[0], gdn_slot=slots[0])
+            logits = (self.model.lm_head(hidden[-1]),) if item.sample else ()
+            return logits, [state]
+
+        ids, positions, spans, sample_rows = [], [], [], []
+        for item in batch:
+            start = len(ids)
+            ids.extend(item.token_ids)
+            spans.append(slice(start, len(ids)))
+            positions.extend(range(item.position, item.position + len(item.token_ids)))
+            if item.sample:
+                sample_rows.append(len(ids) - 1)
+        packed = PackedBatch(torch.tensor(positions, device=self.device), spans, sources, slots)
+        hidden, states = self.model(torch.tensor(ids, device=self.device), packed=packed)
+        if not sample_rows:
+            return (), states
+        if len(sample_rows) == 1:
+            row = sample_rows[0]
+            hidden = hidden[row:row + 1]
+        elif len(sample_rows) != len(ids):
+            hidden = hidden.index_select(0, torch.tensor(sample_rows, device=self.device))
+        return self.model.lm_head(hidden), states
+
     def _execute_batch(self, batch: tuple[BatchItem, ...]) -> dict[int, int]:
+        if not batch:
+            return {}
         results = {}
         updates = {}
+        sources, slots = [], []
+        rngs = {}
         with ExitStack() as reservations:
             for item in batch:
-                if item.request_id in updates:
+                if item.request_id in rngs:
                     raise ValueError(f"duplicate request {item.request_id} in batch")
                 position, states, rng = self._requests.get(item.request_id, (0, (), None))
                 if position != item.position:
@@ -111,9 +144,14 @@ class TorchRunner:
                         self.prefix_cache.make_room(position, len(item.token_ids))
                     states = reservations.enter_context(self.paged_kv.reserve(
                         item.request_id, position, len(item.token_ids), states))
-                slot = reservations.enter_context(self.gdn_pool.reserve(item.request_id))
-                tokens = torch.tensor(item.token_ids, device=self.device)
-                hidden, states = self.model(tokens, position, states, gdn_slot=slot)
+                slots.append(reservations.enter_context(self.gdn_pool.reserve(item.request_id)))
+                sources.append(states)
+                rngs[item.request_id] = rng
+
+            logits, next_states = self._forward_batch(batch, sources, slots)
+            rows = iter(logits)
+            for item, state in zip(batch, next_states):
+                rng = rngs[item.request_id]
                 if item.sample:
                     params = item.sampling_params
                     if not params.greedy:
@@ -126,9 +164,8 @@ class TorchRunner:
                                 rng.manual_seed(params.seed)
                         else:
                             rng = rng.clone_state()
-                    logits = self.model.lm_head(hidden[-1])
-                    results[item.request_id] = Sampler.sample(logits[:self._vocab_size], params, generator=rng)
-                updates[item.request_id] = position + len(item.token_ids), states, rng
+                    results[item.request_id] = Sampler.sample(next(rows)[:self._vocab_size], params, generator=rng)
+                updates[item.request_id] = item.position + len(item.token_ids), state, rng
             self._requests.update(updates)
         return results
 
