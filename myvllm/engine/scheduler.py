@@ -1,6 +1,6 @@
 """Build a single-phase batch within a per-step token budget."""
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from enum import Enum
 
@@ -33,7 +33,8 @@ class BatchItem:
     sampling_params: SamplingParams = SamplingParams()
 
 
-def plan_batch(requests: Iterable[Request], token_budget: int) -> tuple[BatchItem, ...]:
+def plan_batch(requests: Iterable[Request], token_budget: int, *, checkpoint_interval: int = 0,
+               prepare_prefill: Callable[[int, tuple[int, ...]], int] | None = None) -> tuple[BatchItem, ...]:
     """Follow admission order and use the oldest request to choose the phase."""
     batch: list[BatchItem] = []
     for request in requests:
@@ -42,7 +43,13 @@ def plan_batch(requests: Iterable[Request], token_budget: int) -> tuple[BatchIte
             continue
         start = request.computed
         if phase == Phase.PREFILL:
-            tokens = request.prompt[start : start + token_budget]
+            if start == 0 and prepare_prefill is not None:
+                start = prepare_prefill(request.request_id, request.prompt)
+            end = start + token_budget
+            if checkpoint_interval:
+                boundary = (start // checkpoint_interval + 1) * checkpoint_interval
+                end = min(end, boundary)
+            tokens = request.prompt[start:end]
             sample = start + len(tokens) == len(request.prompt)
         else:
             assert request.last_token is not None

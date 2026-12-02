@@ -7,6 +7,7 @@
 | [DecoderLayer、full attention 与 GDN](models/model-forward.md) | 一个 token 经过哪些运算？追加 KV 要搬多少字节？KV 和 GDN 的跨块状态各用什么精度？ |
 | [Paged KV Cache 的分配与模型读写](cache/block-pool.md) | 模型如何用非连续块读写同一请求的 K/V？一批请求失败后怎样恢复块表？ |
 | [GDN State Pool](cache/gdn-state-pool.md) | 两条请求怎样共享一组槽位？复用时为什么可以保留旧字节？同批失败后怎样重试？ |
+| [Prefix Caching](cache/prefix-caching.md) | 两个请求在哪个边界共享 KV 和 GDN？实际省去多少 prefill token？ |
 | [CPU 参考实现与数值验证](models/cpu-model.md) | 权重如何映射？KV 和 GDN 状态怎样跨块传递？如何复现并解读两种 logits 对照？ |
 | [Sampler 与逐请求采样](engine/sampling.md) | 一行 logits 怎样选出一个 token？GPU 如何批量执行不同策略？请求交错和重试会怎样影响 seed？ |
 

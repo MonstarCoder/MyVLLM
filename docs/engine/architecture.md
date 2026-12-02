@@ -86,6 +86,6 @@ Paged KV Cache 管理 K/V 的存储位置，PagedAttention 通过 block table �
 
 GDN State Pool 在每次 forward 中保留已提交槽位，把新状态写入备用槽位。同步调用方可以在两次 step 之间调用 `engine.cancel_request(request_id)`，立即回收该请求的 KV 块和 GDN 槽位。[状态池与提交边界](../cache/gdn-state-pool.md)
 
-以计划中的 prefix caching 为例，同一个请求若有前 512 个 token 的 KV，却只有位置 384 的有效 GDN 快照，可从前 384 个 token 的共同边界恢复。下一步输入的零基位置是 384。恢复时若把较早的状态配上较晚的输入，形状通常依然合法，但后续 logits 会偏离完整重算。后续章节应以共享前缀分叉的实例验证这一点。
+以 Prefix Caching 为例，同一个请求若有前 512 个 token 的 KV，却只有位置 384 的有效 GDN 快照，可从前 384 个 token 的共同边界恢复。下一步输入的零基位置是 384。恢复时若把较早的状态配上较晚的输入，形状通常依然合法，但后续 logits 会偏离完整重算。启用缓存后，调度器在首次选中请求时通过执行后端取得有效边界。每次前向只处理剩余输入。[完整调用与实测](../cache/prefix-caching.md)
 
 当前可运行的状态轨迹见[推理循环](engine-step.md)。真实权重的加载、状态形状和 logits 对照实验见 [CPU 参考实现与数值验证](../models/cpu-model.md)。

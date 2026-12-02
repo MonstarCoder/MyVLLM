@@ -168,7 +168,7 @@ class PagedKVCache:
             table[old_count:used].copy_(torch.tensor(new, dtype=torch.int32), non_blocking=True)
         return table[:used].unsqueeze(0)
 
-    def _cpu_spans(self, runs: list[tuple[int, int]], new: tuple[int, ...], position: int, end: int):
+    def _append_runs(self, runs: list[tuple[int, int]], new: tuple[int, ...], position: int):
         # Each entry marks the start of a physically contiguous run in logical order.
         logical = (position + self._size - 1) // self._size * self._size
         for block in new:
@@ -176,6 +176,9 @@ class PagedKVCache:
             if not runs or physical != runs[-1][1] + logical - runs[-1][0]:
                 runs.append((logical, physical))
             logical += self._size
+
+    def _cpu_spans(self, runs: list[tuple[int, int]], new: tuple[int, ...], position: int, end: int):
+        self._append_runs(runs, new, position)
         prefix, writes = [], []
         for index, (begin, slot) in enumerate(runs):
             stop = runs[index + 1][0] if index + 1 < len(runs) else end
@@ -213,6 +216,20 @@ class PagedKVCache:
                     self._cpu_runs.pop(request_id, None)
                     self._gpu_tables.pop(request_id, None)
                 raise
+
+    def attach(self, request_id: int, blocks: tuple[int, ...]) -> None:
+        """Restore addressing once; all subsequent reserves append private slots."""
+        self.pool.attach(request_id, blocks)
+        try:
+            if self._kernel is not None:
+                self._cuda_table(request_id, len(blocks) * self._size, blocks)
+            else:
+                runs = []
+                self._append_runs(runs, blocks, 0)
+                self._cpu_runs[request_id] = runs
+        except BaseException:
+            self.release(request_id)
+            raise
 
     def release(self, request_id: int) -> None:
         self.pool.release(request_id)

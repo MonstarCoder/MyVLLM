@@ -19,7 +19,7 @@ def _slot(blocks: Sequence[int], position: int, block_size: int) -> int:
 
 
 class BlockPool:
-    """Allocate exclusive KV blocks for requests in a synchronous execution loop."""
+    """Allocate and reference-count KV blocks for requests in a synchronous execution loop."""
 
     def __init__(self, *, num_blocks: int, block_size: int):
         if type(num_blocks) is not int or num_blocks <= 0:
@@ -28,6 +28,8 @@ class BlockPool:
             raise ValueError("block_size must be a positive integer")
         self._block_size = block_size
         self._free = deque(range(num_blocks))
+        self._capacity = num_blocks
+        self._extra_refs: list[int] | None = None
         self._tables: dict[int, _BlockTable] = {}
 
     @property
@@ -84,9 +86,10 @@ class BlockPool:
                 del self._tables[request_id]
             raise
 
-    def block_table(self, request_id: int) -> tuple[int, ...]:
+    def block_table(self, request_id: int, start_block: int = 0) -> tuple[int, ...]:
         """Return a snapshot in logical block order."""
-        return tuple(self._tables[request_id].blocks)
+        blocks = self._tables[request_id].blocks
+        return tuple(blocks[start_block:]) if start_block else tuple(blocks)
 
     def slot_at(self, request_id: int, position: int) -> int:
         """Look up a reserved logical position, including positions from earlier chunks."""
@@ -95,7 +98,39 @@ class BlockPool:
             raise IndexError("position is outside the reserved token range")
         return _slot(table.blocks, position, self._block_size)
 
+    def retain(self, blocks: Sequence[int]) -> None:
+        if self._extra_refs is None:
+            self._extra_refs = [0] * self._capacity
+        for index, block in enumerate(blocks):
+            try:
+                self._extra_refs[block] += 1
+            except BaseException:
+                for held in range(index):
+                    self._extra_refs[blocks[held]] -= 1
+                raise
+
+    def drop(self, blocks: Sequence[int]) -> None:
+        if self._extra_refs is None:
+            self._free.extend(blocks)
+            return
+        for block in blocks:
+            if self._extra_refs[block]:
+                self._extra_refs[block] -= 1
+            else:
+                self._free.append(block)
+
+    def attach(self, request_id: int, blocks: tuple[int, ...]) -> None:
+        if request_id in self._tables:
+            raise ValueError("request already owns a block table")
+        table = _BlockTable(list(blocks), len(blocks) * self._block_size)
+        self.retain(blocks)
+        try:
+            self._tables[request_id] = table
+        except BaseException:
+            self.drop(blocks)
+            raise
+
     def release(self, request_id: int) -> None:
         table = self._tables.pop(request_id, None)
         if table is not None:
-            self._free.extend(table.blocks)
+            self.drop(table.blocks)

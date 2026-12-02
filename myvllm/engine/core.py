@@ -27,6 +27,8 @@ class Engine:
         if token_budget < 1:
             raise ValueError("token_budget must be positive")
         self._release = getattr(runner, "release", None)
+        self._checkpoint_interval = getattr(runner, "prefix_interval", 0)
+        self._prepare_prefill = runner.prepare_prefill if self._checkpoint_interval else None
         self._runner = runner
         self._token_budget = token_budget
         self._eos_ids = frozenset(eos_ids)
@@ -62,7 +64,8 @@ class Engine:
         return bool(self._requests)
 
     def step(self) -> list[TokenEvent]:
-        batch = plan_batch(self._requests.values(), self._token_budget)
+        batch = plan_batch(self._requests.values(), self._token_budget,
+                           checkpoint_interval=self._checkpoint_interval, prepare_prefill=self._prepare_prefill)
         if not batch:
             return []
         sampled = dict(self._runner.execute(batch))
@@ -72,7 +75,7 @@ class Engine:
         events = []
         for item in batch:
             request = self._requests[item.request_id]
-            request.computed += len(item.token_ids)
+            request.computed = item.position + len(item.token_ids)
             if item.sample:
                 token = sampled[item.request_id]
                 request.last_token = token
