@@ -57,7 +57,7 @@ def _admissible(waiting: Iterable[Request], available_blocks: int | None) -> Ite
 
 
 def plan_batch(running: Iterable[Request], waiting: Iterable[Request], token_budget: int, *,
-               checkpoint_interval: int = 0,
+               prefill_chunk_size: int | None = None, checkpoint_interval: int = 0,
                prepare_prefill: Callable[[int, tuple[int, ...]], int] | None = None,
                available_blocks: int | None = None) -> tuple[BatchItem, ...]:
     """Merge active turns with the admissible FIFO prefix in service order."""
@@ -69,7 +69,8 @@ def plan_batch(running: Iterable[Request], waiting: Iterable[Request], token_bud
         if phase == Phase.PREFILL:
             if start == 0 and prepare_prefill is not None:
                 start = prepare_prefill(request.request_id, request.prompt)
-            end = start + token_budget
+            length = token_budget if prefill_chunk_size is None else min(token_budget, prefill_chunk_size)
+            end = start + length
             if checkpoint_interval:
                 boundary = (start // checkpoint_interval + 1) * checkpoint_interval
                 end = min(end, boundary)

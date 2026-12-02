@@ -19,6 +19,7 @@ def main():
     parser.add_argument("prompt", help="raw text completion prompt")
     parser.add_argument("--max-new-tokens", type=int, default=2)
     parser.add_argument("--token-budget", type=int, default=64)
+    parser.add_argument("--prefill-chunk-size", type=int, help="maximum prefill tokens per request per step")
     parser.add_argument("--device", choices=("cpu", "cuda"), help="default: CUDA when available, else CPU")
     parser.add_argument("--kv-cache", choices=("paged", "contiguous"), default="paged")
     parser.add_argument("--kv-blocks", type=int, help="override automatic physical block count")
@@ -30,6 +31,8 @@ def main():
     args = parser.parse_args()
     if args.max_new_tokens < 1 or args.token_budget < 1:
         parser.error("--max-new-tokens and --token-budget must be positive")
+    if args.prefill_chunk_size is not None and args.prefill_chunk_size < 1:
+        parser.error("--prefill-chunk-size must be positive")
     if (args.block_size is not None and args.block_size < 1) or (args.kv_blocks is not None and args.kv_blocks < 1):
         parser.error("--kv-blocks and --block-size must be positive")
     if args.kv_cache == "contiguous" and (args.kv_blocks is not None or args.block_size is not None):
@@ -59,7 +62,8 @@ def main():
     runner = TorchRunner(load_text_model(args.model, device=device), tokenizer_vocab_size=len(tokenizer),
                          kv_cache=args.kv_cache, kv_blocks=args.kv_blocks, block_size=args.block_size,
                          max_cache_tokens=max_positions if args.kv_cache == "paged" else None)
-    engine = Engine(runner, token_budget=args.token_budget, eos_ids=eos_ids)
+    engine = Engine(runner, token_budget=args.token_budget, eos_ids=eos_ids,
+                    prefill_chunk_size=args.prefill_chunk_size)
     engine.add_request(tokens, max_new_tokens=args.max_new_tokens, sampling_params=sampling_params)
     output = []
     while engine.has_requests:

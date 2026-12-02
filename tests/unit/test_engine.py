@@ -79,6 +79,24 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(engine.step()[0].request_id, c)
         self.assertEqual(engine.step()[0].request_id, a)
 
+    def test_prefill_cap_leaves_tokens_for_peers_in_service_order(self):
+        runner = RecordingRunner()
+        engine = Engine(runner, token_budget=5, prefill_chunk_size=2)
+        engine.add_request([1], max_new_tokens=2)
+        engine.add_request([2] * 7, max_new_tokens=1)
+        engine.step()
+        engine.add_request([3] * 4, max_new_tokens=1)
+        engine.step()
+        self.assertEqual([(item.phase, item.position, len(item.token_ids), item.sample)
+                          for item in runner.batches[-1]],
+                         [(Phase.DECODE, 1, 1, True), (Phase.PREFILL, 2, 2, False),
+                          (Phase.PREFILL, 0, 2, False)])
+
+    def test_invalid_prefill_cap(self):
+        for size in (0, -1, True, 1.5):
+            with self.subTest(size=size), self.assertRaisesRegex(ValueError, "prefill_chunk_size"):
+                Engine(RecordingRunner(), token_budget=8, prefill_chunk_size=size)
+
     def test_full_pool_only_checks_waiting_head(self):
         running = Request(1, (3,), 2, computed=1, last_token=4, kv_claim=1, service_order=2)
 

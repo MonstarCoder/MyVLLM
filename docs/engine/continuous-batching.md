@@ -4,7 +4,7 @@
 
 ## 一轮预算怎么分
 
-新请求加入队尾。引擎从队首依次分配 token 预算，每个请求在同轮至多拿一个片段。decode 拿一个 token。prefill 可拿到剩余预算，还要遵守 prompt 末尾和 Prefix Caching 的 checkpoint 边界。执行成功后，完成的请求退出，本轮得到服务且仍在运行的请求移到队尾。预算已经用尽时，尚未服务的请求保留在队首。模型或采样抛错时，队列次序和逻辑进度都能从原处重试。
+新请求加入队尾。引擎从队首依次分配 token 预算，每个请求在同轮至多拿一个片段。decode 拿一个 token。prefill 可拿到剩余预算，还要遵守单请求 chunk 上限（如配置）、prompt 末尾和 Prefix Caching 的 checkpoint 边界。执行成功后，完成的请求退出，本轮得到服务且仍在运行的请求移到队尾。预算已经用尽时，尚未服务的请求保留在队首。模型或采样抛错时，队列次序和逻辑进度都能从原处重试。[Chunked Prefill](chunked-prefill.md)
 
 下面回放三个请求。每轮预算为 4，KV block size 为 2，池有 8 块，关闭 Prefix Caching。A、B、C 分别在第 1、2、3 轮开始前到达。三者的 prompt 长度为 3、5、1，最多生成 3、2、1 个 token。
 

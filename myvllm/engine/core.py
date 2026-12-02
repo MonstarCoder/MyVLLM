@@ -24,9 +24,13 @@ class TokenEvent:
 
 
 class Engine:
-    def __init__(self, runner: ModelRunner, *, token_budget: int, eos_ids: Sequence[int] = ()):
+    def __init__(self, runner: ModelRunner, *, token_budget: int, eos_ids: Sequence[int] = (),
+                 prefill_chunk_size: int | None = None):
         if token_budget < 1:
             raise ValueError("token_budget must be positive")
+        if prefill_chunk_size is not None and (type(prefill_chunk_size) is not int or prefill_chunk_size < 1):
+            raise ValueError("prefill_chunk_size must be a positive integer")
+        self._prefill_chunk_size = prefill_chunk_size
         self._release = getattr(runner, "release", None)
         self._checkpoint_interval = getattr(runner, "prefix_interval", 0)
         self._prepare_prefill = runner.prepare_prefill if self._checkpoint_interval else None
@@ -77,7 +81,7 @@ class Engine:
     def step(self) -> list[TokenEvent]:
         available = self._kv_capacity.num_blocks - self._claimed_blocks if self._kv_capacity else None
         batch = plan_batch(self._running.values(), self._waiting.values(), self._token_budget,
-                           available_blocks=available,
+                           available_blocks=available, prefill_chunk_size=self._prefill_chunk_size,
                            checkpoint_interval=self._checkpoint_interval, prepare_prefill=self._prepare_prefill)
         if not batch:
             return []
