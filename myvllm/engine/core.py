@@ -27,19 +27,26 @@ class TokenEvent:
 class Engine:
     def __init__(self, runner: ModelRunner, *, token_budget: int, eos_ids: Sequence[int] = (),
                  prefill_chunk_size: int | None = None, draft_tokens: int = 0,
-                 prompt_lookup_min: int | None = None, prompt_lookup_max: int | None = None):
+                 prompt_lookup_min: int | None = None, prompt_lookup_max: int | None = None,
+                 draft_method: str = "ngram"):
         if token_budget < 1:
             raise ValueError("token_budget must be positive")
         if prefill_chunk_size is not None and (type(prefill_chunk_size) is not int or prefill_chunk_size < 1):
             raise ValueError("prefill_chunk_size must be a positive integer")
         if type(draft_tokens) is not int or draft_tokens < 0:
             raise ValueError("draft_tokens must be a non-negative integer")
+        if draft_method not in ("ngram", "mtp"):
+            raise ValueError("draft_method must be ngram or mtp")
+        self._mtp = draft_method == "mtp" and draft_tokens > 0
+        if self._mtp and not getattr(runner, "supports_mtp", False):
+            raise ValueError("MTP requires a runner with native MTP weights")
         self._lookup_bounds = lookup_bounds(prompt_lookup_min, prompt_lookup_max)
         self._draft_tokens = draft_tokens
         self._prefill_chunk_size = prefill_chunk_size
         self._release = getattr(runner, "release", None)
         self._checkpoint_interval = getattr(runner, "prefix_interval", 0)
         self._prepare_prefill = runner.prepare_prefill if self._checkpoint_interval else None
+        self._prepare_mtp_prefill = runner.prepare_mtp_prefill if self._mtp and self._checkpoint_interval else None
         self._kv_capacity = getattr(runner, "kv_capacity", None)
         self._claimed_blocks = 0
         self._runner = runner
@@ -60,12 +67,13 @@ class Engine:
         positions = len(tokens) + max_new_tokens - 1
         claim = self._kv_capacity.claim(positions) if self._kv_capacity else 0
         history = None
-        if self._draft_tokens and self._token_budget > 1 and sampling_params.greedy and max_new_tokens > 2:
+        can_draft = self._draft_tokens > 0 and self._token_budget > 1 and sampling_params.greedy and max_new_tokens > 2
+        if can_draft and not self._mtp:
             history = NgramHistory(tokens, *self._lookup_bounds)
         self._waiting[request_id] = Request(
             request_id, tokens, max_new_tokens, sampling_params=sampling_params, kv_claim=claim,
             service_order=next(self._service_order),
-            history=history,
+            history=history, uses_mtp=can_draft and self._mtp,
         )
         return request_id
 
@@ -93,7 +101,8 @@ class Engine:
         batch = plan_batch(self._running.values(), self._waiting.values(), self._token_budget,
                            available_blocks=available, prefill_chunk_size=self._prefill_chunk_size,
                            draft_tokens=self._draft_tokens, eos_ids=self._eos_ids, kv_capacity=self._kv_capacity,
-                           checkpoint_interval=self._checkpoint_interval, prepare_prefill=self._prepare_prefill)
+                           checkpoint_interval=self._checkpoint_interval, prepare_prefill=self._prepare_prefill,
+                           prepare_mtp_prefill=self._prepare_mtp_prefill)
         if not batch:
             return []
         sampled = dict(self._runner.execute(batch))
@@ -103,9 +112,9 @@ class Engine:
                 continue
             expected_count += 1
             result = sampled.get(item.request_id)
-            if item.verifies_draft:
-                if (not isinstance(result, tuple) or not 1 <= len(result) <= len(item.token_ids)
-                        or result[:-1] != item.token_ids[1:len(result)]
+            if item.verifies_draft or item.mtp_limit:
+                if (not isinstance(result, tuple) or not 1 <= len(result) <= len(item.token_ids) + item.mtp_limit
+                        or (item.verifies_draft and result[:-1] != item.token_ids[1:len(result)])
                         or any(type(token) is not int or token < 0 for token in result)
                         or any(token in self._eos_ids for token in result[:-1])):
                     raise ValueError("invalid greedy verification result")

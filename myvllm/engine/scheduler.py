@@ -37,6 +37,7 @@ class Request:
     kv_claim: int = 0
     service_order: int = 0
     history: NgramHistory | None = None
+    uses_mtp: bool = False
 
 
 @dataclass(frozen=True)
@@ -49,6 +50,10 @@ class BatchItem:
     sampling_params: SamplingParams = SamplingParams()
     eos_ids: frozenset[int] = frozenset()
     verifies_draft: bool = False
+    uses_mtp: bool = False
+    mtp_limit: int = 0
+    next_prompt_token: int | None = None
+    remaining: int = 0
 
 
 def _admissible(waiting: Iterable[Request], available_blocks: int | None) -> Iterable[Request]:
@@ -63,6 +68,7 @@ def _admissible(waiting: Iterable[Request], available_blocks: int | None) -> Ite
 def plan_batch(running: Iterable[Request], waiting: Iterable[Request], token_budget: int, *,
                prefill_chunk_size: int | None = None, checkpoint_interval: int = 0,
                prepare_prefill: Callable[[int, tuple[int, ...]], int] | None = None,
+               prepare_mtp_prefill: Callable[[int, tuple[int, ...]], int] | None = None,
                available_blocks: int | None = None, draft_tokens: int = 0,
                eos_ids: frozenset[int] = frozenset(), kv_capacity: KVCapacity | None = None) -> tuple[BatchItem, ...]:
     """Merge active turns with the admissible FIFO prefix in service order."""
@@ -71,9 +77,14 @@ def plan_batch(running: Iterable[Request], waiting: Iterable[Request], token_bud
     for request in requests:
         phase = Phase.PREFILL if request.computed < len(request.prompt) else Phase.DECODE
         start = request.computed
+        limit = 0
+        remaining = request.max_new_tokens - request.generated
+        uses_mtp = request.uses_mtp and remaining > 1
+        next_prompt_token = None
         if phase == Phase.PREFILL:
             if start == 0 and prepare_prefill is not None:
-                start = prepare_prefill(request.request_id, request.prompt)
+                prepare = prepare_mtp_prefill if uses_mtp else prepare_prefill
+                start = prepare(request.request_id, request.prompt)
             length = token_budget if prefill_chunk_size is None else min(token_budget, prefill_chunk_size)
             end = start + length
             if checkpoint_interval:
@@ -81,18 +92,24 @@ def plan_batch(running: Iterable[Request], waiting: Iterable[Request], token_bud
                 end = min(end, boundary)
             tokens = request.prompt[start:end]
             sample = start + len(tokens) == len(request.prompt)
+            if uses_mtp and not sample:
+                next_prompt_token = request.prompt[start + len(tokens)]
         else:
             assert request.last_token is not None
             tokens = (request.last_token,)
-            if request.history is not None:
-                limit = min(draft_tokens, token_budget - 1, request.max_new_tokens - request.generated - 1)
+            if request.history is not None or uses_mtp:
+                limit = min(draft_tokens, token_budget - 1, remaining - 1)
                 if kv_capacity is not None:
                     limit = min(limit, kv_capacity.num_blocks * kv_capacity.block_size - start - 1)
-                tokens += request.history.propose(limit)
+                limit = max(0, limit)
+                if request.history is not None:
+                    tokens += request.history.propose(limit)
             sample = True
         batch.append(BatchItem(request.request_id, phase, start, tokens, sample, request.sampling_params,
-                               eos_ids=eos_ids, verifies_draft=phase is Phase.DECODE and len(tokens) > 1))
-        token_budget -= len(tokens)
+                               eos_ids=eos_ids, verifies_draft=phase is Phase.DECODE and len(tokens) > 1,
+                               uses_mtp=uses_mtp, mtp_limit=limit if uses_mtp else 0,
+                               next_prompt_token=next_prompt_token, remaining=remaining if uses_mtp else 0))
+        token_budget -= len(tokens) + (limit if uses_mtp else 0)
         if token_budget == 0:
             break
     return tuple(batch)

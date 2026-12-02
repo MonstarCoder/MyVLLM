@@ -7,6 +7,7 @@
 | [Continuous Batching](engine/continuous-batching.md) | decode 与新到达的 prefill 怎样共享一轮预算和一次模型 forward？ |
 | [Chunked Prefill](engine/chunked-prefill.md) | 每轮切多少 token？切块怎样影响已有请求的输出间隔和新请求的首 token 等待？ |
 | [Greedy Speculative Decoding](engine/speculative-decoding.md) | 为什么验证三个草稿可以交付四个 token？拒绝后 KV 和 GDN 怎样回到同一位置？ |
+| [Native MTP](engine/native-mtp.md) | 位置 p 的 hidden 配哪一个 token？猜错后怎样恢复草稿层的 KV？ |
 | [DecoderLayer、full attention 与 GDN](models/model-forward.md) | 一个 token 经过哪些运算？追加 KV 要搬多少字节？KV 和 GDN 的跨块状态各用什么精度？ |
 | [Paged KV Cache 的分配与模型读写](cache/block-pool.md) | 模型如何用非连续块读写同一请求的 K/V？一批请求失败后怎样恢复块表？ |
 | [GDN State Pool](cache/gdn-state-pool.md) | 两条请求怎样共享一组槽位？复用时为什么可以保留旧字节？同批失败后怎样重试？ |

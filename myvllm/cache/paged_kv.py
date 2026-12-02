@@ -14,10 +14,16 @@ if TYPE_CHECKING:
     from myvllm.models.qwen_text import LayerState, QwenText
 
 
+def _cache_layers(model):
+    yield from model.layers
+    if hasattr(model, "mtp"):
+        yield from model.mtp.layers
+
+
 def cache_block_count(model: "QwenText", block_size: int, token_limit: int | None) -> int:
     """Bound auto capacity by free memory and the caller's working set."""
     bytes_per_token = 0
-    for layer in model.layers:
+    for layer in _cache_layers(model):
         if layer.layer_type == "full_attention":
             for proj in (layer.self_attn.k_proj, layer.self_attn.v_proj):
                 bytes_per_token += proj.out_features * proj.weight.element_size()
@@ -53,9 +59,23 @@ class CPUPageView:
     prefix: tuple[tuple[int, int], ...]
     writes: tuple[tuple[int, int], ...]
 
-    def attend(self, q: Tensor, k: Tensor, v: Tensor) -> Tensor:
-        length, heads, dim = q.shape
-        kv_heads = k.size(1)
+    def span(self, offset: int, length: int):
+        prefix = list(self.prefix)
+        writes = []
+        for slot, count in self.writes:
+            before = min(offset, count)
+            if before:
+                prefix.append((slot, before))
+                offset -= before
+            take = min(length, count - before)
+            if take:
+                writes.append((slot + before, take))
+                length -= take
+            if not length:
+                break
+        return CPUPageView(self.keys, self.values, tuple(prefix), tuple(writes))
+
+    def store(self, k: Tensor, v: Tensor):
         if k.dtype != self.keys.dtype and torch.promote_types(k.dtype, self.keys.dtype) != self.keys.dtype:
             raise ValueError(f"cannot store {k.dtype} KV losslessly in a {self.keys.dtype} pool")
         start = 0
@@ -63,6 +83,11 @@ class CPUPageView:
             self.keys.narrow(0, slot, count).copy_(k.narrow(0, start, count))
             self.values.narrow(0, slot, count).copy_(v.narrow(0, start, count))
             start += count
+
+    def attend(self, q: Tensor, k: Tensor, v: Tensor) -> Tensor:
+        length, heads, dim = q.shape
+        kv_heads = k.size(1)
+        self.store(k, v)
 
         # Express GQA as a stride-zero view along the query-group dimension.
         groups = heads // kv_heads
@@ -113,6 +138,19 @@ class CUDAPageView:
     length: Tensor
     kernel: Callable[..., Tensor]
 
+    def span(self, offset: int, length: int):
+        if offset == 0:
+            return self
+        return CUDAPageView(self.keys, self.values, self.table, self.length + offset, self.kernel)
+
+    def store(self, k: Tensor, v: Tensor):
+        positions = self.length + torch.arange(len(k), device=k.device)
+        size = self.keys.shape[1]
+        pages = self.table[0, positions // size].long()
+        slots = positions % size
+        self.keys[pages, slots] = k
+        self.values[pages, slots] = v
+
     def attend(self, q: Tensor, k: Tensor, v: Tensor) -> Tensor:
         # The same kernel appends the new K/V and attends using the page table.
         return self.kernel(q[None], self.keys, self.values, k=k[None], v=v[None],
@@ -144,7 +182,7 @@ class PagedKVCache:
                 raise ValueError("CUDA paged attention requires BF16 or FP16 weights")
             self._kernel = cuda_paged_kernel(block_size)
         self._buffers = {}
-        for index, layer in enumerate(model.layers):
+        for index, layer in enumerate(_cache_layers(model)):
             if layer.layer_type == "full_attention":
                 attention = layer.self_attn
                 heads = attention.k_proj.out_features // attention.head_dim
@@ -191,22 +229,28 @@ class PagedKVCache:
 
     @contextmanager
     def reserve(self, request_id: int, position: int, num_tokens: int,
-                states: tuple["LayerState", ...]) -> Iterator[tuple["LayerState", ...]]:
+                states: tuple["LayerState", ...], *, mtp: bool = False) -> Iterator[tuple["LayerState", ...]]:
         end = position + num_tokens
         with self.pool.reserve_blocks(request_id, position=position, num_tokens=num_tokens) as new:
             inputs = list(states) if states else [None] * self._num_layers
+            if mtp:
+                inputs.append(None)
             runs = None
             try:
                 if self._kernel is not None:
                     table = self._cuda_table(request_id, end, new)
                     length = torch.full((1,), position, device=self._device, dtype=torch.int32)
                     for i, buffers in self._buffers.items():
+                        if i == self._num_layers and not mtp:
+                            continue
                         inputs[i] = CUDAPageView(*buffers, table, length, self._kernel)
                 else:
                     runs = self._cpu_runs.setdefault(request_id, [])
                     mark = len(runs)
                     prefix, writes = self._cpu_spans(runs, new, position, end)
                     for i, buffers in self._buffers.items():
+                        if i == self._num_layers and not mtp:
+                            continue
                         inputs[i] = CPUPageView(*buffers, prefix, writes)
                 yield tuple(inputs)
             except BaseException:

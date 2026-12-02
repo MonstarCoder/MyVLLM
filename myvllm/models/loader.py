@@ -5,14 +5,17 @@ import torch
 from safetensors import safe_open
 from transformers import AutoConfig
 
+from .mtp import NativeMTP
 from .qwen_text import QwenText
 
 
-def load_text_model(directory: Path, *, device: str | torch.device = "cpu") -> QwenText:
+def load_text_model(directory: Path, *, device: str | torch.device = "cpu", load_mtp: bool = False) -> QwenText:
     config = AutoConfig.from_pretrained(directory, local_files_only=True)
     cfg = config.get_text_config()
     with torch.device("meta"):
         model = QwenText(cfg)
+        if load_mtp:
+            model.mtp = NativeMTP(cfg)
     expected = dict(model.named_parameters())
     loaded = {}
     for shard in sorted(directory.glob("*.safetensors")):
@@ -20,7 +23,7 @@ def load_text_model(directory: Path, *, device: str | torch.device = "cpu") -> Q
             for name in file.keys():
                 if name.startswith("model.language_model."):
                     key = name.removeprefix("model.language_model.")
-                elif name == "lm_head.weight":
+                elif name == "lm_head.weight" or (load_mtp and name.startswith("mtp.")):
                     key = name
                 else:
                     continue

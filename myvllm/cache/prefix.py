@@ -38,6 +38,7 @@ class _BlockChain:
 class _Checkpoint:
     chain: _BlockChain
     state: GDNSlot
+    mtp_next: int | None = None
 
 
 @dataclass
@@ -59,7 +60,7 @@ class PrefixCache:
         self._entries: OrderedDict[bytes, _Checkpoint] = OrderedDict()
         self._prompts: dict[int, _Prompt] = {}
 
-    def prepare(self, request_id: int, tokens: tuple[int, ...], precision: str) -> tuple[int, GDNSlot | None]:
+    def prepare(self, request_id: int, tokens: tuple[int, ...], precision: str, *, mtp: bool = False) -> tuple[int, GDNSlot | None]:
         previous = self._prompts.get(request_id)
         if previous is not None:
             # A failed first batch can re-enter admission before host progress commits.
@@ -81,8 +82,8 @@ class PrefixCache:
         for index in range(count - 1, -1, -1):
             key = keys[index]
             entry = self._entries.get(key)
-            if entry is not None:
-                start = (index + 1) * self.interval
+            start = (index + 1) * self.interval
+            if entry is not None and (not mtp or tokens[start] == entry.mtp_next):
                 plan = _Prompt(keys, start, precision, entry.chain)
                 self._prompts[request_id] = plan
                 entry.chain.owners += 1
@@ -115,7 +116,7 @@ class PrefixCache:
         while self._entries and self.kv.pool.num_free_blocks < needed:
             self.evict_oldest()
 
-    def commit(self, request_id: int, end: int, final: bool, precision: str) -> None:
+    def commit(self, request_id: int, end: int, final: bool, precision: str, mtp_next: int | None = None) -> None:
         prompt = self._prompts.get(request_id)
         if prompt is None:
             return
@@ -126,7 +127,7 @@ class PrefixCache:
         if end % self.interval == 0:
             key = prompt.keys[end // self.interval - 1]
             try:
-                self._store(request_id, key, prompt)
+                self._store(request_id, key, prompt, mtp_next)
             except MemoryError:
                 # Forward already committed. A failed optional cache insertion
                 # must not force the engine to retry a successful step.
@@ -135,8 +136,9 @@ class PrefixCache:
         if final:
             self.release(request_id)
 
-    def _store(self, request_id: int, key: bytes, prompt: _Prompt) -> None:
-        if key in self._entries:
+    def _store(self, request_id: int, key: bytes, prompt: _Prompt, mtp_next: int | None = None) -> None:
+        previous = self._entries.get(key)
+        if previous is not None and (previous.mtp_next is not None or mtp_next is None):
             self._entries.move_to_end(key)
             return
         parent = prompt.chain
@@ -147,7 +149,7 @@ class PrefixCache:
         try:
             state = self.gdn.pin(request_id)
             try:
-                self._entries[key] = _Checkpoint(chain, state)
+                self._entries[key] = _Checkpoint(chain, state, mtp_next)
             except BaseException:
                 self.gdn.drop(state)
                 raise
@@ -158,6 +160,12 @@ class PrefixCache:
         # The new segment is owned by the prompt and the published checkpoint.
         chain.owners += 1
         prompt.chain = chain
+        if previous is not None:
+            # A target-only checkpoint can now also serve MTP requests. Live
+            # readers and descendants retain their own references to its pages.
+            previous.chain.drop(self.kv.pool)
+            self.gdn.drop(previous.state)
+            self._entries.move_to_end(key)
         if len(self._entries) > self.capacity:
             self.evict_oldest()
 

@@ -1,5 +1,6 @@
 """Execute requests on the PyTorch device holding the model weights."""
 from contextlib import ExitStack
+from dataclasses import replace
 
 import torch
 
@@ -31,6 +32,8 @@ class TorchRunner:
                  block_size: int | None = None, max_cache_tokens: int | None = None,
                  prefix_cache_entries: int = 0, prefix_interval: int | None = None):
         self.model = model
+        self.supports_mtp = getattr(model, "mtp", None) is not None
+        self._mtp_states = {}
         self._vocab_size = model.lm_head.out_features if tokenizer_vocab_size is None else tokenizer_vocab_size
         if not 1 <= self._vocab_size <= model.lm_head.out_features:
             raise ValueError("tokenizer vocabulary must fit the model output head")
@@ -77,9 +80,12 @@ class TorchRunner:
     def prepare_prefill(self, request_id: int, prompt: tuple[int, ...]) -> int:
         return self._with_eviction(self._prepare_prefill, request_id, prompt)
 
-    def _prepare_prefill(self, request_id: int, prompt: tuple[int, ...]) -> int:
+    def prepare_mtp_prefill(self, request_id: int, prompt: tuple[int, ...]) -> int:
+        return self._with_eviction(self._prepare_prefill, request_id, prompt, True)
+
+    def _prepare_prefill(self, request_id: int, prompt: tuple[int, ...], mtp: bool = False) -> int:
         try:
-            start, slot = self.prefix_cache.prepare(request_id, prompt, self._precision())
+            start, slot = self.prefix_cache.prepare(request_id, prompt, self._precision(), mtp=mtp)
             if slot is not None:
                 self._requests[request_id] = start, tuple(slot), None
             elif start == 0:
@@ -109,17 +115,24 @@ class TorchRunner:
         for item in batch:
             if item.phase == Phase.PREFILL:
                 end = item.position + len(item.token_ids)
-                self.prefix_cache.commit(item.request_id, end, item.sample, precision)
+                successor = None
+                if item.uses_mtp:
+                    successor = results[item.request_id] if item.sample else item.next_prompt_token
+                self.prefix_cache.commit(item.request_id, end, item.sample, precision, successor)
         return results
 
-    def _forward_batch(self, batch, sources, slots, replays):
+    def _forward_batch(self, batch, sources, slots, replays, mtp_rows):
         if len(batch) == 1:
             item = batch[0]
             tokens = torch.tensor(item.token_ids, device=self.device)
             if item.verifies_draft:
                 hidden, state = self.model(tokens, item.position, sources[0], gdn_slot=slots[0], replays=replays)
+                if mtp_rows is not None:
+                    mtp_rows.append(hidden)
                 return self.model.lm_head(hidden), [state]
             hidden, state = self.model(tokens, item.position, sources[0], gdn_slot=slots[0])
+            if mtp_rows is not None:
+                mtp_rows.append(hidden)
             logits = (self.model.lm_head(hidden[-1]),) if item.sample else ()
             return logits, [state]
 
@@ -135,6 +148,8 @@ class TorchRunner:
                 sample_rows.append(len(ids) - 1)
         packed = PackedBatch(torch.tensor(positions, device=self.device), spans, sources, slots, replays)
         hidden, states = self.model(torch.tensor(ids, device=self.device), packed=packed)
+        if mtp_rows is not None:
+            mtp_rows.extend(hidden[span] for span in spans)
         if not sample_rows:
             return (), states
         if len(sample_rows) == 1:
@@ -152,8 +167,33 @@ class TorchRunner:
         sources, slots = [], []
         rngs = {}
         replays = None
+        mtp_rows = [] if any(item.uses_mtp for item in batch) else None
+        expanded = list(batch) if mtp_rows is not None else batch
+        mtp_views = {}
+        mtp_updates = {}
         with ExitStack() as reservations:
             for index, item in enumerate(batch):
+                if item.request_id in rngs:
+                    raise ValueError(f"duplicate request {item.request_id} in batch")
+                position, states, rng = self._requests.get(item.request_id, (0, (), None))
+                if position != item.position:
+                    raise ValueError(f"cache position mismatch for request {item.request_id}")
+                reserved = len(item.token_ids) + item.mtp_limit
+                if self.paged_kv is not None:
+                    if self.prefix_cache is not None:
+                        self.prefix_cache.make_room(position, reserved)
+                    states = reservations.enter_context(self.paged_kv.reserve(
+                        item.request_id, position, reserved, states, mtp=item.uses_mtp))
+                if item.uses_mtp:
+                    previous, cache = self._mtp_states.get(item.request_id, (None, None))
+                    if self.paged_kv is not None:
+                        cache, states = states[-1], states[:-1]
+                    mtp_views[item.request_id] = cache
+                    if item.mtp_limit:
+                        drafts = self.model.mtp.propose(self.model, previous, cache, position, item.mtp_limit,
+                                                        self._vocab_size)
+                        item = replace(item, token_ids=item.token_ids + drafts, verifies_draft=True)
+                        expanded[index] = item
                 if item.verifies_draft:
                     if (item.phase is not Phase.DECODE or not item.sample or not item.sampling_params.greedy
                             or item.position < 1 or len(item.token_ids) < 2):
@@ -161,23 +201,13 @@ class TorchRunner:
                     if replays is None:
                         replays = [None] * len(batch)
                     replays[index] = []
-                if item.request_id in rngs:
-                    raise ValueError(f"duplicate request {item.request_id} in batch")
-                position, states, rng = self._requests.get(item.request_id, (0, (), None))
-                if position != item.position:
-                    raise ValueError(f"cache position mismatch for request {item.request_id}")
-                if self.paged_kv is not None:
-                    if self.prefix_cache is not None:
-                        self.prefix_cache.make_room(position, len(item.token_ids))
-                    states = reservations.enter_context(self.paged_kv.reserve(
-                        item.request_id, position, len(item.token_ids), states))
                 slots.append(reservations.enter_context(self.gdn_pool.reserve(item.request_id)))
                 sources.append(states)
                 rngs[item.request_id] = rng
 
-            logits, next_states = self._forward_batch(batch, sources, slots, replays)
+            logits, next_states = self._forward_batch(expanded, sources, slots, replays, mtp_rows)
             row = 0
-            for index, (item, state) in enumerate(zip(batch, next_states)):
+            for index, (item, state) in enumerate(zip(expanded, next_states)):
                 rng = rngs[item.request_id]
                 count = len(item.token_ids)
                 if item.verifies_draft:
@@ -208,11 +238,34 @@ class TorchRunner:
                             rng = rng.clone_state()
                     results[item.request_id] = Sampler.sample(logits[row][:self._vocab_size], params, generator=rng)
                     row += 1
+                if item.uses_mtp:
+                    draft_state = self._advance_mtp(item, count, results.get(item.request_id), mtp_rows[index],
+                                                    mtp_views[item.request_id])
+                    mtp_updates[item.request_id] = draft_state
                 updates[item.request_id] = item.position + count, state, rng
             self._requests.update(updates)
+            self._mtp_states.update(mtp_updates)
         return results
 
+    def _advance_mtp(self, item, count, result, hidden, cache):
+        """Overwrite tentative draft rows with the target's confirmed hidden/token pairs."""
+        if item.sample:
+            outputs = result if isinstance(result, tuple) else (result,)
+            successor = outputs[-1]
+            predict = item.remaining - len(outputs) > 1 and successor not in item.eos_ids
+            publish = (item.phase is Phase.PREFILL and self.prefix_cache is not None
+                       and (item.position + count) % self.prefix_interval == 0)
+            if not predict and not publish:
+                return None, None
+        else:
+            successor = item.next_prompt_token
+            predict = False
+        shifted = item.token_ids[1:count] + (successor,)
+        embedding = self.model.embed_tokens(torch.tensor(shifted, device=self.device))
+        return self.model.mtp.extend(hidden[:count], embedding, item.position, cache, predict=predict)
+
     def release(self, request_id: int) -> None:
+        self._mtp_states.pop(request_id, None)
         self._requests.pop(request_id, None)
         if self.prefix_cache is not None:
             self.prefix_cache.release(request_id)

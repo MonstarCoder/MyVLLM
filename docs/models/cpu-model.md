@@ -17,7 +17,7 @@ flowchart TD
 
 ## 权重如何装入自己的模型
 
-先通过 AutoConfig 取 text_config，其中 layer_types 决定每一层使用 GDN 还是 full attention。加载器先在 meta 设备建立模块，以参数名和形状描述模型，此时没有分配随机的 27B 权重。然后逐个打开 safetensors 分片，将 model.language_model 前缀下的参数映射到文本主干，并单独处理 lm_head.weight。视觉参数和 MTP 分支属于此 checkpoint 的其他计算路径。
+先通过 AutoConfig 取 text_config，其中 layer_types 决定每一层使用 GDN 还是 full attention。加载器先在 meta 设备建立模块，以参数名和形状描述模型，此时没有分配随机的 27B 权重。然后逐个打开 safetensors 分片，将 model.language_model 前缀下的参数映射到文本主干，并单独处理 lm_head.weight。启用 Native MTP 时，加载器额外绑定 checkpoint 内的草稿层参数。[MTP 权重与单步对照](../engine/native-mtp.md)
 
 例如，`model.language_model.layers.0.linear_attn.A_log` 映射到 `layers.0.linear_attn.A_log`。先检查名称、形状及重复键，再以 strict=True、assign=True 绑定张量。这让缺少一层权重直接表现为加载错误，也避免为目标参数额外复制完整模型。[加载器](../../myvllm/models/loader.py) · [模型结构](../../myvllm/models/qwen_text.py)
 

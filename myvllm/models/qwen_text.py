@@ -102,11 +102,14 @@ class GatedAttention(nn.Module):
     def _project(self, x, positions):
         length = x.shape[0]
         q, gate = self.q_proj(x).reshape(length, -1, 2 * self.head_dim).chunk(2, dim=-1)
-        k = self.k_proj(x).reshape(length, -1, self.head_dim)
-        v = self.v_proj(x).reshape(length, -1, self.head_dim)
         q = self.rotate(self.q_norm(q), positions)
-        k = self.rotate(self.k_norm(k), positions)
+        k, v = self.project_kv(x, positions)
         return q, k, v, gate
+
+    def project_kv(self, x, positions):
+        k = self.k_proj(x).reshape(len(x), -1, self.head_dim)
+        v = self.v_proj(x).reshape(len(x), -1, self.head_dim)
+        return self.rotate(self.k_norm(k), positions), v
 
     def _attend(self, q, k, v, positions, state):
         if isinstance(state, (CPUPageView, CUDAPageView)):
