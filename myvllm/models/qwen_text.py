@@ -287,14 +287,18 @@ class DecoderLayer(nn.Module):
         self.post_attention_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
         self.mlp = MLP(cfg)
 
-    def forward(self, x, positions, state, output=None, *, spans=None, replays=None):
+    def feed_forward(self, residual):
+        return residual + self.mlp(self.post_attention_layernorm(residual))
+
+    def forward(self, x, positions, state, output=None, *, spans=None, replays=None, decode_graph=None):
         normed = self.input_layernorm(x)
         if self.layer_type == "full_attention":
             update, new_state = self.self_attn(normed, positions, state, spans=spans)
         else:
             update, new_state = self.linear_attn(normed, positions, state, output, spans=spans, replays=replays)
-        x = x + update
-        return x + self.mlp(self.post_attention_layernorm(x)), new_state
+        if decode_graph is not None:
+            return decode_graph.finish(self, x, update), new_state
+        return self.feed_forward(x + update), new_state
 
 
 class QwenText(nn.Module):
@@ -309,16 +313,17 @@ class QwenText(nn.Module):
 
     def forward(self, tokens: Tensor, position: int = 0,
                 states: tuple[LayerState, ...] = (), *,
-                gdn_slot: GDNSlot | None = None, packed: PackedBatch | None = None, replays=None, captured=None):
+                gdn_slot: GDNSlot | None = None, packed: PackedBatch | None = None, replays=None, captured=None, decode_graph=None):
         """Return hidden rows and updated state for the input sequence or packed requests."""
         if packed is not None:
-            return self._forward_packed(tokens, packed, captured)
+            return self._forward_packed(tokens, packed, captured, decode_graph)
         x = self.embed_tokens(tokens)
         positions = torch.arange(position, position + len(tokens), device=x.device)
         next_states = []
         for index, layer in enumerate(self.layers):
             output = gdn_slot[index] if gdn_slot is not None else None
-            x, state = layer(x, positions, states[index] if states else None, output, replays=replays)
+            x, state = layer(x, positions, states[index] if states else None, output, replays=replays,
+                             decode_graph=decode_graph)
             if gdn_slot is not None and layer.layer_type == "linear_attention":
                 gdn_slot[index] = state
             if captured is not None and index in captured:
@@ -326,14 +331,15 @@ class QwenText(nn.Module):
             next_states.append(state)
         return self.norm(x), tuple(next_states)
 
-    def _forward_packed(self, tokens: Tensor, packed: PackedBatch, captured=None):
+    def _forward_packed(self, tokens: Tensor, packed: PackedBatch, captured=None, decode_graph=None):
         """Project all token rows together. Recurrent and attention reads stay inside each span."""
         x = self.embed_tokens(tokens)
         next_states = [[] for _ in packed.spans]
         for index, layer in enumerate(self.layers):
             sources = [state[index] if state else None for state in packed.sources]
             outputs = [slot[index] for slot in packed.slots] if layer.layer_type == "linear_attention" else None
-            x, saved = layer(x, packed.positions, sources, outputs, spans=packed.spans, replays=packed.replays)
+            x, saved = layer(x, packed.positions, sources, outputs, spans=packed.spans, replays=packed.replays,
+                             decode_graph=decode_graph)
             if captured is not None and index in captured:
                 captured[index] = x
             for row, state in enumerate(saved):

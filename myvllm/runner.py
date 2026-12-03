@@ -7,6 +7,7 @@ import torch
 from myvllm.cache.prefix import PrefixCache
 from myvllm.cache.gdn_pool import GDNStatePool
 from myvllm.cache.paged_kv import PagedKVCache, cache_block_count
+from myvllm.models.decode_graph import DecodeGraphs
 from myvllm.models.qwen_text import AttentionState, LayerState, PackedBatch, QwenText
 from myvllm.sampling.sampler import Sampler
 from myvllm.engine.scheduler import BatchItem, KVCapacity, Phase
@@ -30,8 +31,10 @@ class TorchRunner:
     def __init__(self, model: QwenText, *, tokenizer_vocab_size: int | None = None,
                  kv_cache: str = "paged", kv_blocks: int | None = None,
                  block_size: int | None = None, max_cache_tokens: int | None = None,
-                 prefix_cache_entries: int = 0, prefix_interval: int | None = None, dflash2=None):
+                 prefix_cache_entries: int = 0, prefix_interval: int | None = None, dflash2=None,
+                 decode_graph_buckets: tuple[int, ...] = ()):
         self.model = model
+        self.decode_graphs = DecodeGraphs(model, decode_graph_buckets) if decode_graph_buckets else None
         self.supports_mtp = getattr(model, "mtp", None) is not None
         self._mtp_states = {}
         self.dflash2 = dflash2
@@ -125,6 +128,9 @@ class TorchRunner:
         return results
 
     def _forward_batch(self, batch, sources, slots, replays, mtp_rows, captured):
+        graph = self.decode_graphs.select(batch) if self.decode_graphs is not None else None
+        if graph is not None:
+            self.decode_graphs.replays += 1
         if len(batch) == 1:
             item = batch[0]
             tokens = torch.tensor(item.token_ids, device=self.device)
@@ -133,7 +139,8 @@ class TorchRunner:
                 if mtp_rows is not None:
                     mtp_rows.append(hidden)
                 return self.model.lm_head(hidden), [state]
-            hidden, state = self.model(tokens, item.position, sources[0], gdn_slot=slots[0], captured=captured)
+            hidden, state = self.model(tokens, item.position, sources[0], gdn_slot=slots[0], captured=captured,
+                                       decode_graph=graph)
             if mtp_rows is not None:
                 mtp_rows.append(hidden)
             logits = (self.model.lm_head(hidden[-1]),) if item.sample else ()
@@ -150,7 +157,8 @@ class TorchRunner:
             elif item.sample:
                 sample_rows.append(len(ids) - 1)
         packed = PackedBatch(torch.tensor(positions, device=self.device), spans, sources, slots, replays)
-        hidden, states = self.model(torch.tensor(ids, device=self.device), packed=packed, captured=captured)
+        hidden, states = self.model(torch.tensor(ids, device=self.device), packed=packed, captured=captured,
+                                    decode_graph=graph)
         if mtp_rows is not None:
             mtp_rows.extend(hidden[span] for span in spans)
         if not sample_rows:

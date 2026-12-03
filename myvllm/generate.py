@@ -27,6 +27,8 @@ def main():
     parser.add_argument("--prompt-lookup-max", type=int, help="longest token suffix to match (one bound fixes n)")
     parser.add_argument("--prefill-chunk-size", type=int, help="maximum prefill tokens per request per step")
     parser.add_argument("--device", choices=("cpu", "cuda"), help="default: CUDA when available, else CPU")
+    parser.add_argument("--decode-graph-buckets", nargs="+", type=int, default=(), metavar="SIZE",
+                        help="enable piecewise CUDA graphs for ordinary decode, e.g. 1 2 4 8")
     parser.add_argument("--gdn-backend", choices=("torch", "fla"), default="torch")
     parser.add_argument("--kv-cache", choices=("paged", "contiguous"), default="paged")
     parser.add_argument("--kv-blocks", type=int, help="override automatic physical block count")
@@ -38,6 +40,8 @@ def main():
     args = parser.parse_args()
     if args.max_new_tokens < 1 or args.token_budget < 1:
         parser.error("--max-new-tokens and --token-budget must be positive")
+    if any(size < 1 for size in args.decode_graph_buckets):
+        parser.error("--decode-graph-buckets sizes must be positive")
     if args.draft_tokens < 0:
         parser.error("--draft-tokens must be non-negative")
     if args.draft_method == "dflash2" and args.draft_tokens and args.draft_model is None:
@@ -82,6 +86,7 @@ def main():
         from .models.dflash2 import load_dflash2
         drafter = load_dflash2(args.draft_model, model)
     runner = TorchRunner(model, tokenizer_vocab_size=len(tokenizer), dflash2=drafter,
+                         decode_graph_buckets=tuple(args.decode_graph_buckets),
                          kv_cache=args.kv_cache, kv_blocks=args.kv_blocks, block_size=args.block_size,
                          max_cache_tokens=max_positions if args.kv_cache == "paged" else None)
     engine = Engine(runner, token_budget=args.token_budget, eos_ids=eos_ids,
