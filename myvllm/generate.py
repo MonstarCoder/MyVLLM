@@ -27,6 +27,7 @@ def main():
     parser.add_argument("--prompt-lookup-max", type=int, help="longest token suffix to match (one bound fixes n)")
     parser.add_argument("--prefill-chunk-size", type=int, help="maximum prefill tokens per request per step")
     parser.add_argument("--device", choices=("cpu", "cuda"), help="default: CUDA when available, else CPU")
+    parser.add_argument("--gdn-backend", choices=("torch", "fla"), default="torch")
     parser.add_argument("--kv-cache", choices=("paged", "contiguous"), default="paged")
     parser.add_argument("--kv-blocks", type=int, help="override automatic physical block count")
     parser.add_argument("--block-size", type=int, help="slots per block (CPU: 16, CUDA: 256)")
@@ -50,6 +51,8 @@ def main():
     if args.kv_cache == "contiguous" and (args.kv_blocks is not None or args.block_size is not None):
         parser.error("--kv-blocks and --block-size require --kv-cache paged")
     device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
+    if args.gdn_backend == "fla" and device != "cuda":
+        parser.error("--gdn-backend fla requires CUDA")
     if device == "cuda" and not torch.cuda.is_available():
         parser.error("CUDA device unavailable")
     if device == "cuda" and args.kv_cache == "paged":
@@ -72,7 +75,8 @@ def main():
     eos = settings.get("eos_token_id", tokenizer.eos_token_id)
     eos_ids = [eos] if isinstance(eos, int) else eos or []
     max_positions = len(tokens) + args.max_new_tokens - 1
-    model = load_text_model(args.model, device=device, load_mtp=args.draft_method == "mtp" and args.draft_tokens > 0)
+    model = load_text_model(args.model, device=device, gdn_backend=args.gdn_backend,
+                            load_mtp=args.draft_method == "mtp" and args.draft_tokens > 0)
     drafter = None
     if args.draft_method == "dflash2" and args.draft_tokens:
         from .models.dflash2 import load_dflash2

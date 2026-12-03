@@ -5,6 +5,7 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from .gdn_kernel import FLAReplay
 from myvllm.cache.gdn_pool import DeltaState, GDNSlot
 from myvllm.cache.paged_kv import CPUPageView, CUDAPageView
 
@@ -52,7 +53,7 @@ class PackedBatch:
     spans: list[slice]
     sources: list[tuple[LayerState, ...]]
     slots: list[GDNSlot]
-    replays: list[list[GDNReplay] | None] | None = None
+    replays: list[list[GDNReplay | FLAReplay] | None] | None = None
 
 
 def normalize(x: Tensor, eps: float) -> Tensor:
@@ -160,6 +161,7 @@ class DeltaNorm(nn.Module):
 class GatedDeltaNet(nn.Module):
     def __init__(self, cfg):
         super().__init__()
+        self.fla = None
         self.key_dim = cfg.linear_key_head_dim
         self.value_dim = cfg.linear_value_head_dim
         self.key_heads = cfg.linear_num_key_heads
@@ -183,7 +185,7 @@ class GatedDeltaNet(nn.Module):
         heads = heads * torch.rsqrt(heads.square().sum(dim=-1, keepdim=True) + 1e-6)
         return heads.repeat_interleave(self.value_heads // self.key_heads, dim=1)
 
-    def _recur(self, raw, decay, beta, state, output, replay=None):
+    def _recur(self, raw, gate, beta, state, output, replay=None):
         length = raw.shape[1]
         width = self.conv1d.kernel_size[0] - 1
         history = raw.new_zeros(raw.shape[0], width) if state is None else state.history
@@ -191,6 +193,22 @@ class GatedDeltaNet(nn.Module):
         mixed = F.silu(self.conv1d(window)).T
         key_size = self.key_heads * self.key_dim
         q, k, v = mixed.split((key_size, key_size, self.value_heads * self.value_dim), dim=-1)
+        tail = window[:, length:]
+        if self.fla is not None:
+            q = q.reshape(length, self.key_heads, self.key_dim)
+            k = k.reshape_as(q)
+            v = v.reshape(length, self.value_heads, self.value_dim)
+            rows, memory = self.fla.run(q, k, v, gate, beta, state)
+            if output is not None and output.history.dtype == tail.dtype:
+                history = output.history.copy_(tail)
+            else:
+                history = tail.contiguous()
+            next_state = DeltaState(history, memory)
+            if replay is not None:
+                replay.append(FLAReplay(self.fla, state, next_state, window, q, k, v, gate, beta))
+            return rows, next_state
+
+        decay = gate
         q = self.unit_heads(q) * self.key_dim ** -0.5
         k = self.unit_heads(k)
         v = v.reshape(length, self.value_heads, self.value_dim).float()
@@ -208,7 +226,6 @@ class GatedDeltaNet(nn.Module):
         for i in range(length):
             memory = advance_memory(memory, k[i], v[i], decay[i], beta[i], dest)
             outputs.append((memory * q[i, :, :, None]).sum(dim=1))
-        tail = window[:, length:]
         if output is not None and output.history.dtype == tail.dtype:
             output.history.copy_(tail)
             next_state = output
@@ -220,21 +237,28 @@ class GatedDeltaNet(nn.Module):
 
     def forward(self, x, positions, state, output=None, *, spans=None, replays=None):
         raw = self.in_proj_qkv(x).T
-        decay = (-self.A_log.float().exp() *
-                 F.softplus(self.in_proj_a(x).float() + self.dt_bias.float())).exp()
+        gate = -self.A_log.float().exp() * F.softplus(self.in_proj_a(x).float() + self.dt_bias.float())
+        if self.fla is None:
+            gate = gate.exp()
         beta = self.in_proj_b(x).sigmoid().float()
         if spans is None:
-            mixed, next_state = self._recur(raw, decay, beta, state, output,
+            mixed, next_state = self._recur(raw, gate, beta, state, output,
                                             replays[0] if replays is not None else None)
+            if self.fla is None:
+                mixed = torch.stack(mixed)
         else:
             mixed, next_state = [], []
             for row, (span, source, dest) in enumerate(zip(spans, state, output)):
-                part, saved = self._recur(raw[:, span], decay[span], beta[span], source, dest,
+                part, saved = self._recur(raw[:, span], gate[span], beta[span], source, dest,
                                           replays[row] if replays is not None else None)
-                mixed.extend(part)
+                if self.fla is None:
+                    mixed.extend(part)
+                else:
+                    mixed.append(part)
                 next_state.append(saved)
+            mixed = torch.stack(mixed) if self.fla is None else torch.cat(mixed)
         gate = self.in_proj_z(x).reshape(len(x), self.value_heads, self.value_dim)
-        out = self.norm(torch.stack(mixed).to(x.dtype), gate)
+        out = self.norm(mixed.to(x.dtype), gate)
         return self.out_proj(out.flatten(1)), next_state
 
 
