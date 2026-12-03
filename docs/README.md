@@ -5,6 +5,7 @@
 | [架构与模块边界](engine/architecture.md) | 从 CLI 加载 checkpoint 到输出文本经过哪些调用？哪些对象只创建一次，哪些状态按请求释放？ |
 | [逐步运行一次推理循环](engine/engine-step.md) | 为什么一个三 token 的 prompt 可以执行两轮却只产生一个输出？多请求怎样共享预算、提交状态和重试？ |
 | [Continuous Batching](engine/continuous-batching.md) | decode 与新到达的 prefill 怎样共享一轮预算和一次模型 forward？ |
+| [Overlap Scheduling](engine/overlap-scheduling.md) | 下一个 token 尚未采样时，CPU 可以先准备哪些数据？取消和 EOS 怎样使计划失效？ |
 | [Chunked Prefill](engine/chunked-prefill.md) | 每轮切多少 token？切块怎样影响已有请求的输出间隔和新请求的首 token 等待？ |
 | [Greedy Speculative Decoding](engine/speculative-decoding.md) | 为什么验证三个草稿可以交付四个 token？拒绝后 KV 和 GDN 怎样回到同一位置？ |
 | [Native MTP](engine/native-mtp.md) | 位置 p 的 hidden 配哪一个 token？猜错后怎样恢复草稿层的 KV？ |

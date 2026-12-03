@@ -26,6 +26,7 @@ def main():
     parser.add_argument("--prompt-lookup-min", type=int, help="shortest token suffix to match (default range: 2–5)")
     parser.add_argument("--prompt-lookup-max", type=int, help="longest token suffix to match (one bound fixes n)")
     parser.add_argument("--prefill-chunk-size", type=int, help="maximum prefill tokens per request per step")
+    parser.add_argument("--overlap-scheduling", action="store_true", help="plan the next ordinary CUDA batch during forward")
     parser.add_argument("--device", choices=("cpu", "cuda"), help="default: CUDA when available, else CPU")
     parser.add_argument("--decode-graph-buckets", nargs="+", type=int, default=(), metavar="SIZE",
                         help="enable piecewise CUDA graphs for ordinary decode, e.g. 1 2 4 8")
@@ -89,7 +90,7 @@ def main():
                          decode_graph_buckets=tuple(args.decode_graph_buckets),
                          kv_cache=args.kv_cache, kv_blocks=args.kv_blocks, block_size=args.block_size,
                          max_cache_tokens=max_positions if args.kv_cache == "paged" else None)
-    engine = Engine(runner, token_budget=args.token_budget, eos_ids=eos_ids,
+    engine = Engine(runner, token_budget=args.token_budget, eos_ids=eos_ids, overlap_scheduling=args.overlap_scheduling,
                     prefill_chunk_size=args.prefill_chunk_size, draft_tokens=args.draft_tokens, draft_method=args.draft_method,
                     prompt_lookup_min=args.prompt_lookup_min, prompt_lookup_max=args.prompt_lookup_max)
     engine.add_request(tokens, max_new_tokens=args.max_new_tokens, sampling_params=sampling_params)

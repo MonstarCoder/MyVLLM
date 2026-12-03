@@ -2,13 +2,13 @@
 
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from itertools import count
+from dataclasses import dataclass, replace
+from itertools import chain, count
 from typing import Protocol
 
 from myvllm.sampling.params import SamplingParams
 from myvllm.engine.ngram import NgramHistory, lookup_bounds
-from myvllm.engine.scheduler import BatchItem, Request, plan_batch
+from myvllm.engine.scheduler import BatchItem, Phase, Request, plan_batch
 
 
 class ModelRunner(Protocol):
@@ -28,7 +28,7 @@ class Engine:
     def __init__(self, runner: ModelRunner, *, token_budget: int, eos_ids: Sequence[int] = (),
                  prefill_chunk_size: int | None = None, draft_tokens: int = 0,
                  prompt_lookup_min: int | None = None, prompt_lookup_max: int | None = None,
-                 draft_method: str = "ngram"):
+                 draft_method: str = "ngram", overlap_scheduling: bool = False):
         if token_budget < 1:
             raise ValueError("token_budget must be positive")
         if prefill_chunk_size is not None and (type(prefill_chunk_size) is not int or prefill_chunk_size < 1):
@@ -61,6 +61,11 @@ class Engine:
         self._running: OrderedDict[int, Request] = OrderedDict()
         self._service_order = count()
         self._ids = count()
+        self._execute_ahead = None
+        self._prepared_batch = None
+        if overlap_scheduling and not draft_tokens and not self._checkpoint_interval:
+            self._execute_ahead = getattr(runner, "execute_with_lookahead", None)
+
 
     def add_request(self, prompt: Sequence[int], *, max_new_tokens: int,
                     sampling_params: SamplingParams = SamplingParams()) -> int:
@@ -80,6 +85,7 @@ class Engine:
             service_order=next(self._service_order),
             history=history, uses_mtp=can_draft and self._mtp, uses_dflash=can_draft and self._dflash,
         )
+        self._prepared_batch = None
         return request_id
 
     def cancel_request(self, request_id: int) -> bool:
@@ -87,6 +93,7 @@ class Engine:
         if request_id not in self._waiting and request_id not in self._running:
             return False
         self._remove_request(request_id)
+        self._prepared_batch = None
         return True
 
     def _remove_request(self, request_id: int) -> None:
@@ -101,16 +108,60 @@ class Engine:
     def has_requests(self) -> bool:
         return bool(self._running or self._waiting)
 
+    def _plan(self, running, waiting, claimed):
+        available = self._kv_capacity.num_blocks - claimed if self._kv_capacity else None
+        return plan_batch(running, waiting, self._token_budget,
+                          available_blocks=available, prefill_chunk_size=self._prefill_chunk_size,
+                          draft_tokens=self._draft_tokens, eos_ids=self._eos_ids, kv_capacity=self._kv_capacity,
+                          checkpoint_interval=self._checkpoint_interval, prepare_prefill=self._prepare_prefill,
+                          prepare_mtp_prefill=self._prepare_mtp_prefill)
+
+    def _plan_ahead(self, batch):
+        """Project one ordinary step using copies of just the scheduled requests."""
+        touched = set()
+        advanced = []
+        claimed = self._claimed_blocks
+        # Updated requests move behind every existing request, in batch order.
+        order = max((next(reversed(queue.values())).service_order for queue in
+                     (self._running, self._waiting) if queue), default=-1) + 1
+        for item in batch:
+            key = item.request_id
+            touched.add(key)
+            req = self._running.get(key)
+            if req is None:
+                req = self._waiting[key]
+                claimed += req.kv_claim
+            generated = req.generated + int(item.sample)
+            if generated == req.max_new_tokens:
+                claimed -= req.kv_claim
+                continue
+            advanced.append(replace(req, computed=item.position + len(item.token_ids),
+                                    generated=generated, last_token=-1 if item.sample else req.last_token,
+                                    service_order=order))
+            order += 1
+        running = (r for key, r in self._running.items() if key not in touched)
+        waiting = (r for key, r in self._waiting.items() if key not in touched)
+        return self._plan(chain(running, advanced), waiting, claimed)
+
     def step(self) -> list[TokenEvent]:
-        available = self._kv_capacity.num_blocks - self._claimed_blocks if self._kv_capacity else None
-        batch = plan_batch(self._running.values(), self._waiting.values(), self._token_budget,
-                           available_blocks=available, prefill_chunk_size=self._prefill_chunk_size,
-                           draft_tokens=self._draft_tokens, eos_ids=self._eos_ids, kv_capacity=self._kv_capacity,
-                           checkpoint_interval=self._checkpoint_interval, prepare_prefill=self._prepare_prefill,
-                           prepare_mtp_prefill=self._prepare_mtp_prefill)
+        batch = self._prepared_batch
+        self._prepared_batch = None
+        if batch is None:
+            batch = self._plan(self._running.values(), self._waiting.values(), self._claimed_blocks)
+        else:
+            # Tokens unavailable during lookahead become known after the previous step.
+            batch = tuple(replace(item, token_ids=(self._running[item.request_id].last_token,))
+                          if item.phase is Phase.DECODE and item.token_ids == (-1,) else item for item in batch)
         if not batch:
             return []
-        sampled = dict(self._runner.execute(batch))
+        following = None
+        if self._execute_ahead is None:
+            sampled = dict(self._runner.execute(batch))
+        else:
+            def prepare():
+                nonlocal following
+                following = self._plan_ahead(batch)
+            sampled = dict(self._execute_ahead(batch, prepare))
         expected_count = 0
         for item in batch:
             if not item.sample:
@@ -147,8 +198,11 @@ class Engine:
                     finished = request.generated == request.max_new_tokens or token in self._eos_ids
                     events.append(TokenEvent(item.request_id, token, finished))
                 if finished:
+                    if request.generated < request.max_new_tokens:
+                        following = None  # Unexpected EOS changes both membership and admission.
                     self._remove_request(item.request_id)
                     continue
             request.service_order = next(self._service_order)
             self._running.move_to_end(item.request_id)
+        self._prepared_batch = following
         return events

@@ -78,6 +78,18 @@ class TorchRunner:
             raise ValueError("prefix_interval requires positive prefix_cache_entries")
         self._requests: dict[int, tuple[int, tuple[LayerState, ...], torch.Generator | None]] = {}
 
+    @property
+    def execute_with_lookahead(self):
+        # A subclass that changes execute() owns its dispatch semantics.
+        if (self.device.type == "cuda" and self.prefix_cache is None
+                and type(self).execute is TorchRunner.execute):
+            return self._execute_with_lookahead
+        return None
+
+    @torch.inference_mode()
+    def _execute_with_lookahead(self, batch, prepare):
+        return self._execute_batch(batch, after_forward=prepare)
+
     def _precision(self) -> str:
         if torch.is_autocast_enabled(self.device.type):
             return str(torch.get_autocast_dtype(self.device.type))
@@ -170,7 +182,7 @@ class TorchRunner:
             hidden = hidden.index_select(0, torch.tensor(sample_rows, device=self.device))
         return self.model.lm_head(hidden), states
 
-    def _execute_batch(self, batch: tuple[BatchItem, ...]) -> dict[int, int | tuple[int, ...]]:
+    def _execute_batch(self, batch: tuple[BatchItem, ...], after_forward=None) -> dict[int, int | tuple[int, ...]]:
         if not batch:
             return {}
         results = {}
@@ -225,6 +237,9 @@ class TorchRunner:
                 rngs[item.request_id] = rng
 
             logits, next_states = self._forward_batch(expanded, sources, slots, replays, mtp_rows, captured)
+            if after_forward is not None:
+                # Device work is enqueued. Plan before sampling reads GPU results on the host.
+                after_forward()
             packed_start = 0
             row = 0
             for index, (item, state) in enumerate(zip(expanded, next_states)):
