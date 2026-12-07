@@ -44,6 +44,7 @@ MyVLLM 是面向 **Qwen3.8-27B 纯文本生成**的推理引擎，以 GPU 为主
 - [ ] **Prefill CUDA Graph（后续支持）** — 计划按本轮 prefill 的总 token 数分桶，覆盖 Chunked Prefill，并对照 eager 验证输出和耗时。
 - [ ] **Overlap Scheduling（已接入，待 GPU trace 验收）** — 在新请求加入、取消及结束时验证结果归属和资源回收，用 trace 检查 CPU 调度与 GPU 执行的重叠区间。[预排、失效与 trace 验收](docs/engine/overlap-scheduling.md)
 - [ ] **Tensor Parallelism（TP）** — 在真实双卡上验证 TP=2 权重切分、集合通信和各 rank 的请求顺序，以 TP=1 输出为正确性参照。
+  - [x] **MLP 通道切分** — 两个进程从 checkpoint 加载互补分片，验证一次 all-reduce 后的层输出。[切分原理与 27B 单层对照](docs/models/tensor-parallel-mlp.md)
 - [ ] **Expert Parallelism（EP）** — 将 Qwen3.6-35B-A3B 的路由专家分布到多张 GPU，按路由分发 token，并将加权专家输出合并回原 token 位置。在双卡上覆盖跨卡路由、某张卡本轮没有收到 token 和多请求批次。用相同权重和输入 token 对照 EP=1 的 prefill 与 decode logits，记录数值误差。
 
 ### 服务入口
