@@ -72,12 +72,12 @@ class RMSNorm(nn.Module):
 
 
 class GatedAttention(nn.Module):
-    def __init__(self, cfg):
+    def __init__(self, cfg, *, head_partitions=1):
         super().__init__()
         self.head_dim = cfg.head_dim
         self.groups = cfg.num_attention_heads // cfg.num_key_value_heads
-        q_size = cfg.num_attention_heads * self.head_dim
-        kv_size = cfg.num_key_value_heads * self.head_dim
+        q_size = (cfg.num_attention_heads // head_partitions) * self.head_dim
+        kv_size = (cfg.num_key_value_heads // head_partitions) * self.head_dim
         self.q_proj = nn.Linear(cfg.hidden_size, 2 * q_size, bias=cfg.attention_bias)
         self.k_proj = nn.Linear(cfg.hidden_size, kv_size, bias=cfg.attention_bias)
         self.v_proj = nn.Linear(cfg.hidden_size, kv_size, bias=cfg.attention_bias)

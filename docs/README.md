@@ -13,6 +13,7 @@
 | [DecoderLayer、full attention 与 GDN](models/model-forward.md) | 一个 token 经过哪些运算？追加 KV 要搬多少字节？KV 和 GDN 的跨块状态各用什么精度？ |
 | [Decode CUDA Graph](engine/decode-cuda-graph.md) | 哪些运算适合捕获？为什么填充行不会修改真实请求的缓存？ |
 | [Tensor Parallel MLP](models/tensor-parallel-mlp.md) | 三个矩阵该沿哪一维切？为什么只需一次 all-reduce？ |
+| [Tensor Parallel Attention](models/tensor-parallel-attention.md) | 哪些 query 共享 KV？两个 rank 怎样保留各自的 KV 并还原输出？ |
 | [CUDA PagedAttention 与 GDN kernels](models/cuda-kernels.md) | 两类算子各自读取什么历史？怎样检查状态更新并测量 prefill、decode 耗时？ |
 | [Paged KV Cache 的分配与模型读写](cache/block-pool.md) | 模型如何用非连续块读写同一请求的 K/V？一批请求失败后怎样恢复块表？ |
 | [GDN State Pool](cache/gdn-state-pool.md) | 两条请求怎样共享一组槽位？复用时为什么可以保留旧字节？同批失败后怎样重试？ |
