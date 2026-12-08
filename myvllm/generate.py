@@ -16,6 +16,13 @@ from myvllm.engine.ngram import lookup_bounds
 from myvllm.sampling.params import SamplingParams
 
 
+def checkpoint_eos_ids(directory, tokenizer):
+    config_path = directory / "generation_config.json"
+    settings = json.loads(config_path.read_text()) if config_path.exists() else {}
+    eos = settings.get("eos_token_id", tokenizer.eos_token_id)
+    return [eos] if isinstance(eos, int) else eos or []
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path, help="local Qwen3.8-27B checkpoint directory")
@@ -95,10 +102,7 @@ def generate(args, device, sampling_params, parser, tp_group=None):
     tokens = tokenizer.encode(args.prompt)
     if not tokens:
         parser.error("prompt must encode to at least one token")
-    config_path = args.model / "generation_config.json"
-    settings = json.loads(config_path.read_text()) if config_path.exists() else {}
-    eos = settings.get("eos_token_id", tokenizer.eos_token_id)
-    eos_ids = [eos] if isinstance(eos, int) else eos or []
+    eos_ids = checkpoint_eos_ids(args.model, tokenizer)
     max_positions = len(tokens) + args.max_new_tokens - 1
     model = load_text_model(args.model, device=device, gdn_backend=args.gdn_backend, tp_group=tp_group,
                             load_mtp=args.draft_method == "mtp" and args.draft_tokens > 0)

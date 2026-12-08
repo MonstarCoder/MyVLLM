@@ -3,6 +3,7 @@
 | 章节 | 读完后可以验证的问题 |
 |---|---|
 | [架构与模块边界](engine/architecture.md) | 从 CLI 加载 checkpoint 到输出文本经过哪些调用？哪些对象只创建一次，哪些状态按请求释放？ |
+| [终端多轮对话](engine/chat.md) | 第二轮怎样保留上文？重置历史与命中 Prefix Cache 怎样同时成立？ |
 | [逐步运行一次推理循环](engine/engine-step.md) | 为什么一个三 token 的 prompt 可以执行两轮却只产生一个输出？多请求怎样共享预算、提交状态和重试？ |
 | [Continuous Batching](engine/continuous-batching.md) | decode 与新到达的 prefill 怎样共享一轮预算和一次模型 forward？ |
 | [Overlap Scheduling](engine/overlap-scheduling.md) | 下一个 token 尚未采样时，CPU 可以先准备哪些数据？取消和 EOS 怎样使计划失效？ |
