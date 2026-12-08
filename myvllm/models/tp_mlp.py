@@ -10,6 +10,8 @@ from .tp_weights import load_layer_weights
 
 
 class TensorParallelMLP(MLP):
+    shard_axes = {"gate_proj.weight": 0, "up_proj.weight": 0, "down_proj.weight": 1}
+
     def __init__(self, cfg, group):
         size = dist.get_world_size(group)
         if size < 1 or cfg.intermediate_size % size:
@@ -34,6 +36,5 @@ def load_mlp_layer(directory: Path, layer_index: int, *, group=None, device="cpu
         layer = MLP(cfg) if group is None else TensorParallelMLP(cfg, group)
     rank = 0 if group is None else dist.get_rank(group)
     size = 1 if group is None else dist.get_world_size(group)
-    axes = {"gate_proj.weight": 0, "up_proj.weight": 0, "down_proj.weight": 1}
     prefix = f"model.language_model.layers.{layer_index}.mlp."
-    return load_layer_weights(layer, directory, prefix, axes, rank, size, device)
+    return load_layer_weights(layer, directory, prefix, TensorParallelMLP.shard_axes, rank, size, device)

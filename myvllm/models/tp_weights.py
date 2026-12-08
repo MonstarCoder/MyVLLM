@@ -17,6 +17,25 @@ def _read_packed_rows(tensor, local_shape, local_widths, rank, size, device):
     return result
 
 
+def read_tp_weight(name, tensor, local_shape, axis, packed_widths, rank, size, device):
+    shape = list(local_shape)
+    indices = [slice(None)] * len(shape)
+    sharded = axis is not None and size > 1
+    if sharded:
+        width = shape[axis]
+        indices[axis] = slice(rank * width, (rank + 1) * width)
+        shape[axis] *= size
+    if packed_widths and (axis != 0 or sum(packed_widths) != local_shape[0]):
+        raise ValueError(f"invalid packed row widths for {name}")
+    if list(tensor.get_shape()) != shape or tensor.get_dtype() not in ("BF16", "F32"):
+        raise ValueError(f"invalid shape or dtype for {name}")
+    if sharded and packed_widths:
+        return _read_packed_rows(tensor, local_shape, packed_widths, rank, size, device)
+    part = tensor[tuple(indices)]
+    return part.to(device=device, copy=sharded and device.type == "cpu",
+                   memory_format=torch.contiguous_format)
+
+
 def load_layer_weights(layer, directory, prefix, shard_axes, rank, size, device, *, packed_rows=None):
     """Read rank-local slices. Packed rows specify consecutive segments by local width."""
     packed_rows = packed_rows or {}
@@ -40,26 +59,10 @@ def load_layer_weights(layer, directory, prefix, shard_axes, rank, size, device,
             for name in files[shard].intersection(file.keys()):
                 key = name.removeprefix(prefix)
                 tensor = file.get_slice(name)
-                shape = list(params[key].shape)
-                indices = [slice(None)] * len(shape)
-                sharded = key in shard_axes and size > 1
-                if sharded:
-                    axis = shard_axes[key]
-                    width = shape[axis]
-                    indices[axis] = slice(rank * width, (rank + 1) * width)
-                    shape[axis] *= size
-                if key in packed_rows and (shard_axes[key] != 0 or sum(packed_rows[key]) != params[key].shape[0]):
-                    raise ValueError(f"invalid packed row widths for {name}")
-                if key in weights or list(tensor.get_shape()) != shape:
-                    raise ValueError(f"duplicate or invalid shape for {name}")
-                if tensor.get_dtype() not in ("BF16", "F32"):
-                    raise ValueError(f"unsupported dtype for {name}")
-                if sharded and key in packed_rows:
-                    weights[key] = _read_packed_rows(tensor, params[key].shape, packed_rows[key], rank, size, device)
-                    continue
-                part = tensor[tuple(indices)]
-                weights[key] = part.to(device=device, copy=sharded and device.type == "cpu",
-                                       memory_format=torch.contiguous_format)
+                if key in weights:
+                    raise ValueError(f"duplicate weight: {name}")
+                weights[key] = read_tp_weight(name, tensor, params[key].shape, shard_axes.get(key),
+                                              packed_rows.get(key), rank, size, device)
     if len({weight.dtype for weight in weights.values()}) > 1:
         raise ValueError(f"parameter dtypes differ in {prefix}")
     layer.load_state_dict(weights, strict=True, assign=True)

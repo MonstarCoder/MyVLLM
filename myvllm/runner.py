@@ -3,6 +3,7 @@ from contextlib import ExitStack
 from dataclasses import replace
 
 import torch
+import torch.distributed as dist
 
 from myvllm.cache.prefix import PrefixCache
 from myvllm.cache.gdn_pool import GDNStatePool
@@ -34,6 +35,10 @@ class TorchRunner:
                  prefix_cache_entries: int = 0, prefix_interval: int | None = None, dflash2=None,
                  decode_graph_buckets: tuple[int, ...] = ()):
         self.model = model
+        self.tp_group = getattr(model, "tp_group", None)
+        self.samples_here = self.tp_group is None or dist.get_rank(self.tp_group) == 0
+        if self.tp_group is not None and (prefix_cache_entries or dflash2 is not None or decode_graph_buckets):
+            raise ValueError("TP runner supports eager generation without prefix sharing or draft models")
         self.decode_graphs = DecodeGraphs(model, decode_graph_buckets) if decode_graph_buckets else None
         self.supports_mtp = getattr(model, "mtp", None) is not None
         self._mtp_states = {}
@@ -56,7 +61,19 @@ class TorchRunner:
                 raise ValueError("max_cache_tokens must be a positive integer")
             if kv_blocks is None:
                 draft_bytes = dflash2.cache_budget_per_token() if dflash2 is not None else 0
-                kv_blocks = cache_block_count(model, block_size, max_cache_tokens, draft_bytes_per_token=draft_bytes)
+                try:
+                    kv_blocks = cache_block_count(model, block_size, max_cache_tokens,
+                                                 draft_bytes_per_token=draft_bytes)
+                except MemoryError:
+                    if self.tp_group is None:
+                        raise
+                    kv_blocks = 0
+                if self.tp_group is not None:
+                    capacity = torch.tensor(kv_blocks, device=self.device)
+                    dist.all_reduce(capacity, op=dist.ReduceOp.MIN, group=self.tp_group)
+                    kv_blocks = int(capacity)
+                    if kv_blocks < 1:
+                        raise MemoryError("auto KV budget cannot hold one block on every TP rank")
             self.kv_capacity = KVCapacity(kv_blocks, block_size)
             self.paged_kv = PagedKVCache(model, num_blocks=kv_blocks, block_size=block_size)
         elif kv_blocks is not None or block_size is not None or max_cache_tokens is not None:
@@ -81,7 +98,7 @@ class TorchRunner:
     @property
     def execute_with_lookahead(self):
         # A subclass that changes execute() owns its dispatch semantics.
-        if (self.device.type == "cuda" and self.prefix_cache is None
+        if (self.tp_group is None and self.device.type == "cuda" and self.prefix_cache is None
                 and type(self).execute is TorchRunner.execute):
             return self._execute_with_lookahead
         return None
@@ -155,6 +172,8 @@ class TorchRunner:
                                        decode_graph=graph)
             if mtp_rows is not None:
                 mtp_rows.append(hidden)
+            if self.tp_group is not None:
+                return (hidden, [len(hidden) - 1] if item.sample else []), [state]
             logits = (self.model.lm_head(hidden[-1]),) if item.sample else ()
             return logits, [state]
 
@@ -173,18 +192,78 @@ class TorchRunner:
                                     decode_graph=graph)
         if mtp_rows is not None:
             mtp_rows.extend(hidden[span] for span in spans)
+        if self.tp_group is not None:
+            return (hidden, sample_rows), states
+        return self._project_rows(hidden, sample_rows), states
+
+    def _project_rows(self, hidden, sample_rows):
         if not sample_rows:
-            return (), states
+            return ()
         if len(sample_rows) == 1:
             row = sample_rows[0]
             hidden = hidden[row:row + 1]
-        elif len(sample_rows) != len(ids):
+        elif len(sample_rows) != len(hidden):
             hidden = hidden.index_select(0, torch.tensor(sample_rows, device=self.device))
-        return self.model.lm_head(hidden), states
+        return self.model.lm_head(hidden)
+
+    def _sample_row(self, logits, params, rng):
+        # Clone committed RNG state so a failed batch can retry the same draw.
+        if not params.greedy:
+            if rng is None:
+                rng = torch.Generator(device=self.device)
+                if params.seed is None:
+                    rng.seed()
+                else:
+                    rng.manual_seed(params.seed)
+            else:
+                rng = rng.clone_state()
+        return Sampler.sample(logits[:self._vocab_size], params, generator=rng), rng
+
+    def _tp_sample(self, hidden, rows, batch, rngs):
+        """Only the leader projects and samples. Every rank commits the same IDs or error."""
+        if not rows:
+            return {}
+        sampled = [item for item in batch if item.sample]
+        ids = torch.empty(len(rows), device=self.device, dtype=torch.long)
+        cause = None
+        if self.samples_here:
+            try:
+                logits = self._project_rows(hidden, rows)
+                if all(item.sampling_params.greedy for item in sampled):
+                    peaks = logits.new_empty(len(rows))
+                    torch.max(logits[:, :self._vocab_size], dim=-1, out=(peaks, ids))
+                    ids.masked_fill_(~torch.isfinite(peaks), -1)
+                else:
+                    tokens = []
+                    for row, item in zip(logits, sampled):
+                        key = item.request_id
+                        token, rngs[key] = self._sample_row(row, item.sampling_params, rngs[key])
+                        tokens.append(token)
+                    ids.copy_(torch.as_tensor(tokens))
+            except (ValueError, RuntimeError, MemoryError) as exc:
+                # Encode a recoverable leader-only failure in the already allocated message.
+                cause = exc
+                if isinstance(exc, (torch.OutOfMemoryError, MemoryError)):
+                    ids.fill_(-2)
+                elif isinstance(exc, ValueError):
+                    ids.fill_(-1)
+                else:
+                    ids.fill_(-3)
+        dist.broadcast(ids, src=dist.get_global_rank(self.tp_group, 0), group=self.tp_group)
+        tokens = ids.tolist()
+        if -2 in tokens:
+            raise torch.OutOfMemoryError("output allocation failed on TP sampling rank") from cause
+        if -3 in tokens:
+            raise RuntimeError("output projection or sampling failed on TP sampling rank") from cause
+        if -1 in tokens:
+            raise ValueError("invalid logits or sampling parameters on TP sampling rank") from cause
+        return {item.request_id: token for item, token in zip(sampled, tokens)}
 
     def _execute_batch(self, batch: tuple[BatchItem, ...], after_forward=None) -> dict[int, int | tuple[int, ...]]:
         if not batch:
             return {}
+        if self.tp_group is not None and any(item.verifies_draft or item.uses_mtp or item.uses_dflash for item in batch):
+            raise ValueError("TP runner supports ordinary prefill and decode")
         results = {}
         updates = {}
         sources, slots = [], []
@@ -240,6 +319,8 @@ class TorchRunner:
             if after_forward is not None:
                 # Device work is enqueued. Plan before sampling reads GPU results on the host.
                 after_forward()
+            if self.tp_group is not None:
+                results = self._tp_sample(*logits, batch, rngs)
             packed_start = 0
             row = 0
             for index, (item, state) in enumerate(zip(expanded, next_states)):
@@ -259,19 +340,8 @@ class TorchRunner:
                             state = tuple(AttentionState(s.keys[:, :end], s.values[:, :end])
                                           if isinstance(s, AttentionState) else s for s in state)
                     results[item.request_id] = confirmed
-                elif item.sample:
-                    params = item.sampling_params
-                    if not params.greedy:
-                        # Commit RNG progress with cache progress only after the batch succeeds.
-                        if rng is None:
-                            rng = torch.Generator(device=self.device)
-                            if params.seed is None:
-                                rng.seed()
-                            else:
-                                rng.manual_seed(params.seed)
-                        else:
-                            rng = rng.clone_state()
-                    results[item.request_id] = Sampler.sample(logits[row][:self._vocab_size], params, generator=rng)
+                elif item.sample and self.tp_group is None:
+                    results[item.request_id], rng = self._sample_row(logits[row], item.sampling_params, rng)
                     row += 1
                 if item.uses_mtp:
                     draft_state = self._advance_mtp(item, count, results.get(item.request_id), mtp_rows[index],

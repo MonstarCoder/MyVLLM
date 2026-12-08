@@ -45,4 +45,4 @@ Qwen3.8-27B revision `37561816`，随机 hidden states 种子 42，两个 Gloo r
 | 4 行 prefill | 0.015625 | 0.0000747548 |
 | 1 行 decode，与 B 的 2 行 prefill 同批 | 0.00390625 | 0.000270468 |
 
-BF16 局部点积在求和前已经舍入。测试对 BF16 路径的输出和状态逐元素检查 `abs(error) <= 0.008 + 0.02 * abs(reference)`，另用 FP32 小模型执行 `1e-6 + 1e-4 * abs(reference)` 的检查。权重分片要求精确相等。整模型 TP 生成和双卡 NCCL 性能仍待验收。
+BF16 局部点积在求和前已经舍入。测试对 BF16 路径的输出和状态逐元素检查 `abs(error) <= 0.008 + 0.02 * abs(reference)`，另用 FP32 小模型执行 `1e-6 + 1e-4 * abs(reference)` 的检查。权重分片要求精确相等。整模型结果见[TP 生成验证](tensor-parallel-generation.md)。双卡性能仍待验收。

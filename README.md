@@ -47,6 +47,7 @@ MyVLLM 是面向 **Qwen3.8-27B 纯文本生成**的推理引擎，以 GPU 为主
   - [x] **MLP 通道切分** — 两个进程从 checkpoint 加载互补分片，验证一次 all-reduce 后的层输出。[切分原理与 27B 单层对照](docs/models/tensor-parallel-mlp.md)
   - [x] **Attention head 切分** — 按 GQA 组切分 gated attention 权重和 KV heads，逐 rank 对照单层 prefill、增量 decode 输出及 KV 内容。[原理与单层验收](docs/models/tensor-parallel-attention.md)
   - [x] **GDN head 切分** — 两个 rank 分别保存本地 conv history 和 FP32 recurrent state。验证同批增量 decode、新请求 prefill 和单层输出。[切分原理与状态对照](docs/models/tensor-parallel-gdn.md)
+  - [x] **整模型 TP 生成** — 离线入口支持 `--tp-size`，共享采样结果并保留 rank 本地状态。[完整调用链与 logits 对照](docs/models/tensor-parallel-generation.md)
 - [ ] **Expert Parallelism（EP）** — 将 Qwen3.6-35B-A3B 的路由专家分布到多张 GPU，按路由分发 token，并将加权专家输出合并回原 token 位置。在双卡上覆盖跨卡路由、某张卡本轮没有收到 token 和多请求批次。用相同权重和输入 token 对照 EP=1 的 prefill 与 decode logits，记录数值误差。
 
 ### 服务入口

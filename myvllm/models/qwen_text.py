@@ -275,18 +275,22 @@ class MLP(nn.Module):
 
 
 class DecoderLayer(nn.Module):
-    def __init__(self, cfg, layer_type):
+    def __init__(self, cfg, layer_type, *, tp_group=None):
         super().__init__()
         self.layer_type = layer_type
+        if tp_group is not None:
+            from .tp_attention import TensorParallelAttention
+            from .tp_gdn import TensorParallelGDN
+            from .tp_mlp import TensorParallelMLP
         if layer_type == "full_attention":
-            self.self_attn = GatedAttention(cfg)
+            self.self_attn = GatedAttention(cfg) if tp_group is None else TensorParallelAttention(cfg, tp_group)
         elif layer_type == "linear_attention":
-            self.linear_attn = GatedDeltaNet(cfg)
+            self.linear_attn = GatedDeltaNet(cfg) if tp_group is None else TensorParallelGDN(cfg, tp_group)
         else:
             raise ValueError(f"unsupported layer type: {layer_type}")
         self.input_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
-        self.mlp = MLP(cfg)
+        self.mlp = MLP(cfg) if tp_group is None else TensorParallelMLP(cfg, tp_group)
 
     def feed_forward(self, residual):
         return residual + self.mlp(self.post_attention_layernorm(residual))
@@ -303,12 +307,13 @@ class DecoderLayer(nn.Module):
 
 
 class QwenText(nn.Module):
-    def __init__(self, cfg):
+    def __init__(self, cfg, *, tp_group=None):
         super().__init__()
         if cfg.model_type != "qwen3_5_text" or cfg.hidden_act != "silu":
             raise ValueError("expected a dense Qwen3.8-compatible text configuration")
         self.embed_tokens = nn.Embedding(cfg.vocab_size, cfg.hidden_size)
-        self.layers = nn.ModuleList(DecoderLayer(cfg, kind) for kind in cfg.layer_types)
+        self.tp_group = tp_group
+        self.layers = nn.ModuleList(DecoderLayer(cfg, kind, tp_group=tp_group) for kind in cfg.layer_types)
         self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
         self.lm_head = nn.Linear(cfg.hidden_size, cfg.vocab_size, bias=False)
 

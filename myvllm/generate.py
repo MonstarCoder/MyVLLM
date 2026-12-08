@@ -1,9 +1,11 @@
 """Offline text completion with paged KV caching."""
 import argparse
 import json
+import os
 from pathlib import Path
 
 import torch
+import torch.distributed as dist
 from transformers import AutoTokenizer
 
 from myvllm.cache.paged_kv import cuda_paged_kernel
@@ -30,6 +32,7 @@ def main():
     parser.add_argument("--device", choices=("cpu", "cuda"), help="default: CUDA when available, else CPU")
     parser.add_argument("--decode-graph-buckets", nargs="+", type=int, default=(), metavar="SIZE",
                         help="enable piecewise CUDA graphs for ordinary decode, e.g. 1 2 4 8")
+    parser.add_argument("--tp-size", type=int, default=1, help="number of tensor parallel ranks, launched with torchrun")
     parser.add_argument("--gdn-backend", choices=("torch", "fla"), default="torch")
     parser.add_argument("--kv-cache", choices=("paged", "contiguous"), default="paged")
     parser.add_argument("--kv-blocks", type=int, help="override automatic physical block count")
@@ -39,6 +42,10 @@ def main():
     parser.add_argument("--top-p", type=float, default=1.0, help="nucleus probability threshold")
     parser.add_argument("--seed", type=int, help="request-local sampling seed")
     args = parser.parse_args()
+    if args.tp_size < 1 or int(os.environ.get("WORLD_SIZE", 1)) != args.tp_size:
+        parser.error("--tp-size must match the torchrun world size")
+    if args.tp_size > 1 and (args.draft_tokens or args.decode_graph_buckets or args.overlap_scheduling):
+        parser.error("TP supports eager generation without drafting or overlap scheduling")
     if args.max_new_tokens < 1 or args.token_budget < 1:
         parser.error("--max-new-tokens and --token-budget must be positive")
     if any(size < 1 for size in args.decode_graph_buckets):
@@ -60,6 +67,8 @@ def main():
         parser.error("--gdn-backend fla requires CUDA")
     if device == "cuda" and not torch.cuda.is_available():
         parser.error("CUDA device unavailable")
+    if args.tp_size > 1 and device == "cuda":
+        torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
     if device == "cuda" and args.kv_cache == "paged":
         try:
             cuda_paged_kernel(args.block_size or 256)
@@ -71,6 +80,17 @@ def main():
                                          top_p=args.top_p, seed=args.seed)
     except ValueError as exc:
         parser.error(str(exc))
+    if args.tp_size == 1:
+        generate(args, device, sampling_params, parser)
+        return
+    dist.init_process_group("nccl" if device == "cuda" else "gloo")
+    try:
+        generate(args, device, sampling_params, parser, tp_group=dist.group.WORLD)
+    finally:
+        dist.destroy_process_group()
+
+
+def generate(args, device, sampling_params, parser, tp_group=None):
     tokenizer = AutoTokenizer.from_pretrained(args.model, local_files_only=True)
     tokens = tokenizer.encode(args.prompt)
     if not tokens:
@@ -80,7 +100,7 @@ def main():
     eos = settings.get("eos_token_id", tokenizer.eos_token_id)
     eos_ids = [eos] if isinstance(eos, int) else eos or []
     max_positions = len(tokens) + args.max_new_tokens - 1
-    model = load_text_model(args.model, device=device, gdn_backend=args.gdn_backend,
+    model = load_text_model(args.model, device=device, gdn_backend=args.gdn_backend, tp_group=tp_group,
                             load_mtp=args.draft_method == "mtp" and args.draft_tokens > 0)
     drafter = None
     if args.draft_method == "dflash2" and args.draft_tokens:
@@ -97,7 +117,8 @@ def main():
     output = []
     while engine.has_requests:
         output.extend(event.token_id for event in engine.step())
-    print(tokenizer.decode(output, skip_special_tokens=True))
+    if tp_group is None or dist.get_rank(tp_group) == 0:
+        print(tokenizer.decode(output, skip_special_tokens=True))
 
 
 if __name__ == "__main__":

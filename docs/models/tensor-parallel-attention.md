@@ -43,4 +43,4 @@ MYVLLM_TP_ATTENTION_CHECKPOINT="$MODEL_DIR" OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 
 | Paged | 4 行 prefill | 0.25 | 0.00107861 |
 | Paged | 1 行 decode | 0.015625 | 0.00090248 |
 
-BF16 的局部输出投影先舍入，再跨 rank 求和，累加次序会影响结果。测试逐元素检查 `abs(error) <= 0.008 + 0.02 * abs(reference)`，同时逐个核对权重切片和各 rank 的 KV。Paged 与 contiguous 的 BF16 测试各选自己的 TP=1 对照，因为底层 attention kernel 的舍入也会造成差异。FP32 小模型额外用更紧的容差交叉检查两条路径。整模型 TP=2、双卡性能和 GPU PagedAttention 仍待验收。
+BF16 的局部输出投影先舍入，再跨 rank 求和，累加次序会影响结果。测试逐元素检查 `abs(error) <= 0.008 + 0.02 * abs(reference)`，同时逐个核对权重切片和各 rank 的 KV。Paged 与 contiguous 的 BF16 测试各选自己的 TP=1 对照，因为底层 attention kernel 的舍入也会造成差异。FP32 小模型额外用更紧的容差交叉检查两条路径。整模型结果见[TP 生成验证](tensor-parallel-generation.md)。双卡性能仍待验收。

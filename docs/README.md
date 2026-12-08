@@ -15,6 +15,7 @@
 | [Tensor Parallel MLP](models/tensor-parallel-mlp.md) | 三个矩阵该沿哪一维切？为什么只需一次 all-reduce？ |
 | [Tensor Parallel Attention](models/tensor-parallel-attention.md) | 哪些 query 共享 KV？两个 rank 怎样保留各自的 KV 并还原输出？ |
 | [Tensor Parallel GDN](models/tensor-parallel-gdn.md) | 为什么 Q、K、V 要分三段切？哪些状态可以一直留在本 rank？ |
+| [整模型 Tensor Parallel 生成](models/tensor-parallel-generation.md) | 谁计算 logits、谁采样，两个 rank 如何推进同一请求？ |
 | [CUDA PagedAttention 与 GDN kernels](models/cuda-kernels.md) | 两类算子各自读取什么历史？怎样检查状态更新并测量 prefill、decode 耗时？ |
 | [Paged KV Cache 的分配与模型读写](cache/block-pool.md) | 模型如何用非连续块读写同一请求的 K/V？一批请求失败后怎样恢复块表？ |
 | [GDN State Pool](cache/gdn-state-pool.md) | 两条请求怎样共享一组槽位？复用时为什么可以保留旧字节？同批失败后怎样重试？ |

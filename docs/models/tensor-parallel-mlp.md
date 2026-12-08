@@ -1,6 +1,6 @@
 # Tensor Parallelism：从一个 Qwen MLP 开始
 
-Tensor Parallelism（TP）把同一层的矩阵乘法拆给多个进程。一个进程在通信组里的编号称为 rank。设两个 rank 都收到了相同的一组 token hidden states `X[T,H]`。这一节只执行一层 dense SwiGLU MLP，目标是每个 rank 持有一半权重，返回相同的完整输出 `Y[T,H]`。当前生成入口仍执行 TP=1。
+Tensor Parallelism（TP）把同一层的矩阵乘法拆给多个进程。一个进程在通信组里的编号称为 rank。设两个 rank 都收到了相同的一组 token hidden states `X[T,H]`。这一节只执行一层 dense SwiGLU MLP，目标是每个 rank 持有一半权重，返回相同的完整输出 `Y[T,H]`。
 
 ## 为什么三个矩阵只需要一次通信
 
@@ -58,4 +58,4 @@ torchrun --standalone --nproc-per-node=2 scripts/compare_tp_mlp.py "$MODEL_DIR" 
 | 1 | 0.015625 | 0.00056167 | −2.671875 |
 | 8 | 0.5 | 0.00067528 | 110.5 |
 
-8 行测试中的最大误差出现在 110.5 附近，对应的相对误差约为 0.45%。BF16 中，局部 down 点积会先舍入，再跨 rank 相加；完整 down 投影的累加顺序不同。脚本逐元素检查 `abs(actual-reference) <= 0.008 + 0.02 * abs(reference)`。FP32 小模型另外使用更严格的对照，防止 BF16 容差掩盖通道错配。双卡 NCCL、完整模型的 prefill/decode logits 和请求顺序仍待后续验收。
+8 行测试中的最大误差出现在 110.5 附近，对应的相对误差约为 0.45%。BF16 中，局部 down 点积会先舍入，再跨 rank 相加；完整 down 投影的累加顺序不同。脚本逐元素检查 `abs(actual-reference) <= 0.008 + 0.02 * abs(reference)`。FP32 小模型另外使用更严格的对照，防止 BF16 容差掩盖通道错配。整模型结果见[TP 生成验证](tensor-parallel-generation.md)。双卡性能仍待验收。

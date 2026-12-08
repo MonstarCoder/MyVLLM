@@ -2,16 +2,19 @@
 from pathlib import Path
 
 import torch
+import torch.distributed as dist
 from safetensors import safe_open
 from transformers import AutoConfig
 
 from .gdn_kernel import FLAKernels
 from .mtp import NativeMTP
 from .qwen_text import QwenText
+from .tp_gdn import TensorParallelGDN, packed_gdn_rows
+from .tp_weights import read_tp_weight
 
 
 def load_text_model(directory: Path, *, device: str | torch.device = "cpu", load_mtp: bool = False,
-                    gdn_backend: str = "torch") -> QwenText:
+                    gdn_backend: str = "torch", tp_group=None) -> QwenText:
     if gdn_backend not in ("torch", "fla"):
         raise ValueError("gdn_backend must be torch or fla")
     if gdn_backend == "fla" and torch.device(device).type != "cuda":
@@ -19,11 +22,25 @@ def load_text_model(directory: Path, *, device: str | torch.device = "cpu", load
     kernels = FLAKernels.load() if gdn_backend == "fla" else None
     config = AutoConfig.from_pretrained(directory, local_files_only=True)
     cfg = config.get_text_config()
+    device = torch.device(device)
+    if tp_group is not None:
+        if load_mtp:
+            raise ValueError("TP with Native MTP is not supported")
+        if (not getattr(cfg, "attn_output_gate", True) or min(cfg.num_key_value_heads, cfg.linear_num_key_heads) < 1
+                or cfg.num_attention_heads % cfg.num_key_value_heads or cfg.linear_num_value_heads % cfg.linear_num_key_heads):
+            raise ValueError("TP requires gated attention and whole head groups")
     with torch.device("meta"):
-        model = QwenText(cfg)
+        model = QwenText(cfg, tp_group=tp_group)
         if load_mtp:
             model.mtp = NativeMTP(cfg)
     expected = dict(model.named_parameters())
+    shard_specs = {}
+    if tp_group is not None:
+        rank, size = dist.get_rank(tp_group), dist.get_world_size(tp_group)
+        for prefix, module in model.named_modules():
+            packed = packed_gdn_rows(module) if isinstance(module, TensorParallelGDN) else {}
+            for param, axis in getattr(module, "shard_axes", {}).items():
+                shard_specs[f"{prefix}.{param}"] = axis, packed.get(param)
     loaded = {}
     for shard in sorted(directory.glob("*.safetensors")):
         with safe_open(shard, framework="pt", device="cpu") as file:
@@ -36,6 +53,11 @@ def load_text_model(directory: Path, *, device: str | torch.device = "cpu", load
                     continue
                 if key not in expected or key in loaded:
                     raise ValueError(f"unexpected or duplicate text weight: {name}")
+                if key in shard_specs:
+                    axis, packed = shard_specs[key]
+                    loaded[key] = read_tp_weight(name, file.get_slice(name), expected[key].shape,
+                                                 axis, packed, rank, size, device)
+                    continue
                 tensor = file.get_tensor(name)
                 if tensor.shape != expected[key].shape or tensor.dtype not in (torch.bfloat16, torch.float32):
                     raise ValueError(f"invalid shape or dtype for {name}")

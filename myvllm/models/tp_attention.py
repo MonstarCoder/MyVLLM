@@ -10,6 +10,8 @@ from .tp_weights import load_layer_weights
 
 
 class TensorParallelAttention(GatedAttention):
+    shard_axes = {"q_proj.weight": 0, "k_proj.weight": 0, "v_proj.weight": 0, "o_proj.weight": 1}
+
     def __init__(self, cfg, group):
         size = dist.get_world_size(group)
         if size < 1 or cfg.num_attention_heads % size or cfg.num_key_value_heads % size:
@@ -37,6 +39,5 @@ def load_attention_layer(directory: Path, layer_index: int, *, group=None, devic
         layer = GatedAttention(cfg) if group is None else TensorParallelAttention(cfg, group)
     rank = 0 if group is None else dist.get_rank(group)
     size = 1 if group is None else dist.get_world_size(group)
-    axes = {"q_proj.weight": 0, "k_proj.weight": 0, "v_proj.weight": 0, "o_proj.weight": 1}
     prefix = f"model.language_model.layers.{layer_index}.self_attn."
-    return load_layer_weights(layer, directory, prefix, axes, rank, size, device)
+    return load_layer_weights(layer, directory, prefix, TensorParallelAttention.shard_axes, rank, size, device)
