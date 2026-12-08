@@ -1,8 +1,8 @@
 <h1><img src="assets/myvllm-logo.png" alt="" width="88" height="88" align="absmiddle"> MyVLLM</h1>
 
-MyVLLM 是面向 **Qwen3.8-27B 纯文本生成**的推理引擎，以 GPU 为主要推理与性能优化目标。当前可运行的 CPU 参考实现用于验证模型和生成结果。权重使用 BF16，Gated DeltaNet（GDN）的 recurrent state 按模型配置使用 FP32。[模型配置](https://huggingface.co/Qwen/Qwen3.8-27B/blob/main/config.json)
+MyVLLM 是面向 **Qwen3.8-27B 纯文本生成**的推理引擎，以 GPU 为主要推理与性能优化目标。当前可运行的 CPU 参考实现用于验证模型和生成结果。Qwen3.8-27B 权重使用 BF16，Gated DeltaNet（GDN）的 recurrent state 按模型配置使用 FP32。[模型配置](https://huggingface.co/Qwen/Qwen3.8-27B/blob/main/config.json)
 
-后续计划支持 **Qwen3.6-35B-A3B** 的纯文本生成，并用该模型验证 Expert Parallelism（EP）。
+计划接入 **Qwen4-35B-A3B** 作为第二个纯文本推理模型，用它验证 Mixture of Experts（MoE）和 Expert Parallelism（EP）。[两种模型的 forward 差异](docs/models/model-forward.md#qwen4-35b-a3b-接入计划)
 
 ## 开发入口
 
@@ -23,7 +23,7 @@ MyVLLM 是面向 **Qwen3.8-27B 纯文本生成**的推理引擎，以 GPU 为主
 
 - [x] **文本模型与权重加载** — 从官方 checkpoint 加载文本主干，用同一组输入 token 对照 Transformers 的 prefill logits，记录数值误差。[27B 实测](docs/models/cpu-model.md#实测记录)
 - [x] **增量 decode** — 同一序列逐 token 解码与整段重算对齐，覆盖gated attention 和 GDN 的 conv state、recurrent state更新。[分块与整段对齐测试](tests/integration/test_generation.py)
-- [ ] **Qwen3.6-35B-A3B 纯文本推理** — 加载官方 BF16 checkpoint 的文本主干，支持hybrid attention、top-8 routing 和 shared expert。用固定权重和相同输入 token 对照 Transformers 的 prefill 与逐 token decode logits，记录数值误差。[模型配置](https://huggingface.co/Qwen/Qwen3.6-35B-A3B/blob/main/config.json)
+- [ ] **Qwen4-35B-A3B 纯文本推理** — 加载官方 FP8 checkpoint 的文本主干，接入 GDN、Qwen Sparse Attention（QSA）、n-gram embedding、Gated Residual 和 MoE。用相同权重和 token 对照 Transformers 的整段 prefill、Chunked Prefill 和逐 token decode logits，记录数值误差。覆盖 n-gram 跨块以及 QSA 需要筛选历史分组的输入。[接入与验收说明](docs/models/model-forward.md#qwen4-35b-a3b-接入计划)
 - [x] **离线生成与采样** — 支持文本和 token ID 输入；验证 greedy、temperature、top-k、top-p，以及 EOS 和最大输出长度。[Sampler 原理与复现](docs/engine/sampling.md)
 
 ### 缓存
@@ -48,7 +48,7 @@ MyVLLM 是面向 **Qwen3.8-27B 纯文本生成**的推理引擎，以 GPU 为主
   - [x] **Attention head 切分** — 按 GQA 组切分 gated attention 权重和 KV heads，逐 rank 对照单层 prefill、增量 decode 输出及 KV 内容。[原理与单层验收](docs/models/tensor-parallel-attention.md)
   - [x] **GDN head 切分** — 两个 rank 分别保存本地 conv history 和 FP32 recurrent state。验证同批增量 decode、新请求 prefill 和单层输出。[切分原理与状态对照](docs/models/tensor-parallel-gdn.md)
   - [x] **整模型 TP 生成** — 离线入口支持 `--tp-size`，共享采样结果并保留 rank 本地状态。[完整调用链与 logits 对照](docs/models/tensor-parallel-generation.md)
-- [ ] **Expert Parallelism（EP）** — 将 Qwen3.6-35B-A3B 的路由专家分布到多张 GPU，按路由分发 token，并将加权专家输出合并回原 token 位置。在双卡上覆盖跨卡路由、某张卡本轮没有收到 token 和多请求批次。用相同权重和输入 token 对照 EP=1 的 prefill 与 decode logits，记录数值误差。
+- [ ] **Expert Parallelism（EP）** — 将 Qwen4-35B-A3B 每层的 256 个 routed experts 分布到多张 GPU。按每个 token 的 top-8 路由分发计算，将加权结果合并回原 token 位置，并计入一次 shared expert 的门控输出。在双卡上覆盖跨卡路由、某张卡本轮没有收到路由 token 和多请求批次。用相同权重和输入 token 对照 EP=1 的 prefill 与 decode logits，记录数值误差。
 
 ### 服务入口
 
@@ -58,7 +58,7 @@ MyVLLM 是面向 **Qwen3.8-27B 纯文本生成**的推理引擎，以 GPU 为主
 
 ### 性能评测
 
-- [ ] **可复现实验** — 固定同一权重 revision、BF16、硬件、并行度、显存预算和请求回放；记录两套引擎版本、启动参数、预热方式和逐轮原始结果。
+- [ ] **可复现实验** — Qwen3.8-27B 使用 BF16 权重，Qwen4-35B-A3B 使用官方 FP8 权重。首轮对测统一使用 BF16 KV cache。MyVLLM 与 vLLM 固定相同的权重 revision、硬件、并行度、显存预算和请求回放，记录引擎版本、启动参数、预热方式和逐轮原始结果。
 - [ ] **离线对测** — 单请求短入长出测逐 token 延迟，多请求长入短出测 prefill 吞吐；分别报告 MyVLLM 与 vLLM 的结果。
 - [ ] **在线对测** — 在相同到达率下回放长短混合请求和共享前缀冷、热负载，比较 p95 time to first token（TTFT）、p95 inter-token latency（ITL）及完成率。[固定到达回放与指标口径](docs/benchmarks/online.md)
 - [ ] **性能追平** — 在预先固定的场景中逐项验证吞吐至少达到 vLLM、延迟至多等于 vLLM。记录重复测量的波动和未达标项，独立跟踪此项与对测完成状态。
