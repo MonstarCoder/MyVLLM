@@ -47,3 +47,36 @@ CUDA 双卡可用相同的 torchrun 命令并指定 `--device cuda`，通信后�
 | 输入 11751 后的 decode | 13 | 0.125 | 0.012525 |
 
 上述离线命令使用 Paged KV，输出为 ` Paris.`（含前导空格）；逐行 logits 用连续 KV 单独对照。这是固定 prompt 的数值验收。双卡 NCCL、GPU PagedAttention 和吞吐、延迟仍需在目标设备上验收。
+
+## TP=1 与 TP=2 的同负载验收
+
+把已经跑通的模型拆到两张卡后，短 decode 可能受每层集合通信延迟限制。要判断并行是否划算，应让两种配置处理相同的输入、执行相同数目的 forward，并记录每轮输出归属。长 prompt 的第一轮主要观察 prefill，后续每个请求每轮贡献一个生成 token，可单独观察 decode 的每步延迟。[验收脚本](../../benchmarks/bench_tensor_parallel.py)
+
+```bash
+torchrun --standalone --nproc-per-node=2 benchmarks/bench_tensor_parallel.py "$MODEL_DIR" --device cuda --decode-steps 8 --repeats 5 > tp-cuda.json
+```
+
+rank 0 先运行 TP=1，释放模型和缓存后，两个 rank 同时加载 TP=2。因此 CUDA 对照要求一张卡能容纳完整权重和本批运行所需显存，且两个进程都具备分页 attention 后端。rank 1 等待基线结果的通信超时默认 60 分钟，大规模回放用 `--timeout-minutes` 设为足以覆盖完整单卡基线的值。默认使用两个不同的 prompt，同时到达，greedy 采样。重复传入 `--prompt` 可改变输入长度与并发。每批预留的物理块数等于各请求最终缓存长度向上取整后的块数之和，短 prompt 也至少占一个块。TP 改变块内的本地 KV heads，两个配置使用相同的逻辑块预算。
+
+两个模式各预热一轮完整生成，再复用 runner 重复回放。每次创建新 Engine，从空请求状态起步。一轮 prefill 产生每个请求的首 token，随后固定执行指定次数的 decode。这里按长度结束，避免 EOS 改变两个负载的测量边界。每轮核对请求 ID、token ID 和结束标记。两个 rank 以及各轮的完整事件都必须与 TP=1 的预热轨迹相同。若 BF16 的舍入差异改变 greedy 选择，脚本会报告第一个分歧步骤，便于返回上节的 logits 对照定位。
+
+- **Prefill** 计时从全部请求入队后开始，包含调度、模型、采样和第一轮事件返回。输入 token 总数除以该耗时得到 prefill tokens/s。
+- **Decode** 连续计完整段，在段末同步设备；每步延迟是段耗时除以步数，吞吐是所有请求在这段生成的 token 总数除以段耗时。模型加载、预热、跨 rank 轨迹核对均在计时区间外。
+- **汇总** 对每次回放的每个阶段取各 rank 耗时最大值，再取多次回放的中位数。JSON 保留每轮每个 rank 的原始毫秒数、固定输入和输出事件、软件版本、设备和各 rank 的峰值显存。每次正式回放开始前重置峰值统计，结束后先读取峰值再核对跨 rank 轨迹。显存采用 PyTorch allocator 的 allocated bytes，包含常驻权重和 KV pool；NCCL 自行分配的缓冲区不计入此指标。
+
+TP=1 和 TP=2 衡量同一引擎的并行效果。与 vLLM 的跨引擎性能验收另用项目清单中的固定基线。
+
+**Gloo 回放**使用 Qwen3.8-27B revision `37561816`、BF16、PyTorch 2.15.0+cpu 和 Xeon Silver 4216。默认两条输入分别为 5 和 3 个 token，批大小为 2。每种配置预热一次，正式回放三次。每个进程使用 4 个计算线程，因此 TP=1 和 TP=2 分别有一个和两个计算进程。该结果只描述这个短输入 Gloo 负载。
+
+```bash
+OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 torchrun --standalone --nproc-per-node=2 benchmarks/bench_tensor_parallel.py "$MODEL_DIR" --device cpu --decode-steps 2 --repeats 3 > tp-gloo.json
+```
+
+首轮和之后两个 decode 步中，请求 0 的 token IDs 为 `[11751,13,198]`，请求 1 为 `[220,15,29922]`。两个 rank 的请求顺序、每步输出和结束标记均与 TP=1 一致。
+
+| 配置 | 三次 prefill（ms） | 三次两步 decode 总耗时（ms） | prefill 中位（ms） | decode 每步中位（ms） | decode 吞吐（token/s） |
+|---|---|---|---:|---:|---:|
+| TP=1 | 21074.6、20874.7、20928.5 | 7552.1、7406.1、7760.6 | 20928.5 | 3776.1 | 0.530 |
+| TP=2 | 12100.5、12036.2、11700.7 | 6518.2、6450.0、5710.7 | 12036.2 | 3225.0 | 0.620 |
+
+表中每轮使用该阶段最慢 rank 的耗时。这次独立回放中双进程配置的两个阶段均较快，每个 rank 的线程数相同，参与计算的总线程数也随 TP 改变。GPU 上的通信开销、显存占用和加速比需以 NCCL 实测为准。

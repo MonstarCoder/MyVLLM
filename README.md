@@ -43,7 +43,7 @@ MyVLLM 是面向 **Qwen3.8-27B 纯文本生成**的推理引擎，以 GPU 为主
 - [ ] **Decode CUDA Graph（已接入，待 GPU 验收）** — 普通单 token decode 支持分段重放。验收覆盖不同 batch 桶、eager 回退、填充行的状态隔离和开关前后的 decode 耗时。[分段捕获、填充隔离与测量入口](docs/engine/decode-cuda-graph.md)
 - [ ] **Prefill CUDA Graph（后续支持）** — 计划按本轮 prefill 的总 token 数分桶，覆盖 Chunked Prefill，并对照 eager 验证输出和耗时。
 - [ ] **Overlap Scheduling（已接入，待 GPU trace 验收）** — 在新请求加入、取消及结束时验证结果归属和资源回收，用 trace 检查 CPU 调度与 GPU 执行的重叠区间。[预排、失效与 trace 验收](docs/engine/overlap-scheduling.md)
-- [ ] **Tensor Parallelism（TP）** — 在真实双卡上验证 TP=2 权重切分、集合通信和各 rank 的请求顺序，以 TP=1 输出为正确性参照。
+- [ ] **Tensor Parallelism（TP）** — 在真实双卡上验证 TP=2 权重切分、集合通信和各 rank 的请求顺序，以 TP=1 输出为正确性参照。[双卡验收与测量入口](docs/models/tensor-parallel-generation.md#tp1-与-tp2-的同负载验收)
   - [x] **MLP 通道切分** — 两个进程从 checkpoint 加载互补分片，验证一次 all-reduce 后的层输出。[切分原理与 27B 单层对照](docs/models/tensor-parallel-mlp.md)
   - [x] **Attention head 切分** — 按 GQA 组切分 gated attention 权重和 KV heads，逐 rank 对照单层 prefill、增量 decode 输出及 KV 内容。[原理与单层验收](docs/models/tensor-parallel-attention.md)
   - [x] **GDN head 切分** — 两个 rank 分别保存本地 conv history 和 FP32 recurrent state。验证同批增量 decode、新请求 prefill 和单层输出。[切分原理与状态对照](docs/models/tensor-parallel-gdn.md)
