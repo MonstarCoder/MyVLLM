@@ -52,8 +52,8 @@ MyVLLM 是面向 **Qwen3.8-27B 纯文本生成**的推理引擎，以 GPU 为主
 
 ### 服务入口
 
-- [ ] **在线生成** — 验证 `/generate`、`/v1/models` 和 `/v1/chat/completions`；greedy 模式下，流式拼接结果与非流式输出一致。
-- [ ] **请求取消** — 客户端在 prefill 或 decode 阶段断开后，请求退出调度，其他请求继续生成，资源可被下一条请求复用。
+- [x] **在线生成** — 验证 `/generate`、`/v1/models` 和 `/v1/chat/completions`；greedy 模式下，流式拼接结果与非流式输出一致。[HTTP 协议与 27B 回放](docs/engine/http-serving.md)
+- [x] **请求取消** — 客户端在 prefill 或 decode 阶段断开后，请求退出调度，其他请求继续生成，资源可被下一条请求复用。[连接断开测试](tests/integration/test_serve.py)
 - [x] **交互式对话** — `python -m myvllm.chat` 使用 checkpoint 的 chat template 进行多轮文本生成。验证后续轮次、前缀命中和 `/reset` 后的首轮结果。[终端入口与复现](docs/engine/chat.md)
 
 ### 性能评测
