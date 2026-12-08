@@ -159,13 +159,13 @@ class DeltaNorm(nn.Module):
 
 
 class GatedDeltaNet(nn.Module):
-    def __init__(self, cfg):
+    def __init__(self, cfg, *, head_partitions=1):
         super().__init__()
         self.fla = None
         self.key_dim = cfg.linear_key_head_dim
         self.value_dim = cfg.linear_value_head_dim
-        self.key_heads = cfg.linear_num_key_heads
-        self.value_heads = cfg.linear_num_value_heads
+        self.key_heads = cfg.linear_num_key_heads // head_partitions
+        self.value_heads = cfg.linear_num_value_heads // head_partitions
         key_size = self.key_heads * self.key_dim
         value_size = self.value_heads * self.value_dim
         channels = 2 * key_size + value_size
