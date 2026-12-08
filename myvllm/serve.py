@@ -20,6 +20,8 @@ def parse_request(body, chat, tokenizer, model_name, context_limit):
     limit_key = "max_tokens" if chat else "max_new_tokens"
     input_key = "messages" if chat else "prompt"
     allowed = {input_key, limit_key, "stream", "model", "temperature", "top_k", "top_p", "seed"}
+    if chat:
+        allowed.add("stream_options")
     if unknown := body.keys() - allowed:
         raise ValueError(f"unsupported fields: {', '.join(sorted(unknown))}")
     if body.get("model", model_name) != model_name:
@@ -28,6 +30,10 @@ def parse_request(body, chat, tokenizer, model_name, context_limit):
     limit = body.get(limit_key, 128)
     if type(stream) is not bool or type(limit) is not int or limit < 1:
         raise ValueError(f"expected a boolean stream and positive integer {limit_key}")
+    options = body.get("stream_options", {})
+    if "stream_options" in body and (not stream or not isinstance(options, dict)
+            or options.keys() - {"include_usage"} or type(options.get("include_usage", False)) is not bool):
+        raise ValueError("stream_options requires a stream and accepts a boolean include_usage")
     for name in ("temperature", "top_p"):
         if name in body and type(body[name]) not in (float, int):
             raise ValueError(f"{name} must be a number")
@@ -55,7 +61,7 @@ def parse_request(body, chat, tokenizer, model_name, context_limit):
             raise ValueError("prompt must contain valid Unicode text") from exc
     if not tokens or len(tokens) + limit - 1 > context_limit:
         raise ValueError(f"prompt and output budget must fit {context_limit} computed positions")
-    return tokens, limit, params, stream
+    return tokens, limit, params, stream, options.get("include_usage", False)
 
 
 def create_app(engine, tokenizer, model_name, context_limit, eos_ids):
@@ -80,7 +86,7 @@ def create_app(engine, tokenizer, model_name, context_limit, eos_ids):
                 body = await request.json()
             except LookupError as exc:
                 raise ValueError("unknown request character encoding") from exc
-            tokens, limit, params, stream = parse_request(body, chat, tokenizer, model_name, context_limit)
+            tokens, limit, params, stream, include_usage = parse_request(body, chat, tokenizer, model_name, context_limit)
         except (ValueError, TemplateError, OverflowError) as exc:
             return web.json_response({"error": {"message": str(exc), "type": "invalid_request_error"}}, status=400)
 
@@ -122,19 +128,21 @@ def create_app(engine, tokenizer, model_name, context_limit, eos_ids):
                     break
             text = tokenizer.decode(ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)
             reason = "stop" if ids[-1] in eos_ids else "length"
+            usage = {"prompt_tokens": len(tokens), "completion_tokens": len(ids), "total_tokens": len(tokens) + len(ids)}
             if stream:
                 # A length cutoff may leave trailing UTF-8 bytes buffered in DecodeStream.
                 tail = text[emitted:]
                 if tail:
                     await send(chunk({"content": tail}) if chat else {"text": tail})
                 await send(chunk({}, reason) if chat else {"text": "", "finish_reason": reason})
+                if include_usage:
+                    await send({**meta, "object": "chat.completion.chunk", "choices": [], "usage": usage})
                 await response.write(b"data: [DONE]\n\n")
                 return response
             if chat:
                 return web.json_response({**meta, "object": "chat.completion",
                     "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": reason}],
-                    "usage": {"prompt_tokens": len(tokens), "completion_tokens": len(ids),
-                              "total_tokens": len(tokens) + len(ids)}})
+                    "usage": usage})
             return web.json_response({"text": text, "token_ids": ids, "finish_reason": reason})
         finally:
             driver.discard(ticket)

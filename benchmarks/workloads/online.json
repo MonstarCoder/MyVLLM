@@ -1,0 +1,36 @@
+{
+  "decode": [
+    {
+      "id": "count",
+      "arrival_ms": 0,
+      "prompt": "Count from 1 to 200 in order, separated by commas. Do not skip any numbers.",
+      "max_tokens": 128
+    }
+  ],
+  "mixed": [
+    {
+      "id": "long",
+      "arrival_ms": 0,
+      "prompt": "Station 01: morning reading 13 degrees, evening reading 17 degrees.\nStation 02: morning reading 14 degrees, evening reading 18 degrees.\nStation 03: morning reading 15 degrees, evening reading 19 degrees.\nStation 04: morning reading 16 degrees, evening reading 20 degrees.\nStation 05: morning reading 17 degrees, evening reading 21 degrees.\nStation 06: morning reading 18 degrees, evening reading 16 degrees.\nStation 07: morning reading 19 degrees, evening reading 17 degrees.\nStation 08: morning reading 12 degrees, evening reading 18 degrees.\nStation 09: morning reading 13 degrees, evening reading 19 degrees.\nStation 10: morning reading 14 degrees, evening reading 20 degrees.\nStation 11: morning reading 15 degrees, evening reading 21 degrees.\nStation 12: morning reading 16 degrees, evening reading 16 degrees.\nStation 13: morning reading 17 degrees, evening reading 17 degrees.\nStation 14: morning reading 18 degrees, evening reading 18 degrees.\nStation 15: morning reading 19 degrees, evening reading 19 degrees.\nStation 16: morning reading 12 degrees, evening reading 20 degrees.\nStation 17: morning reading 13 degrees, evening reading 21 degrees.\nStation 18: morning reading 14 degrees, evening reading 16 degrees.\nStation 19: morning reading 15 degrees, evening reading 17 degrees.\nStation 20: morning reading 16 degrees, evening reading 18 degrees.\nStation 21: morning reading 17 degrees, evening reading 19 degrees.\nStation 22: morning reading 18 degrees, evening reading 20 degrees.\nStation 23: morning reading 19 degrees, evening reading 21 degrees.\nStation 24: morning reading 12 degrees, evening reading 16 degrees.\nStation 25: morning reading 13 degrees, evening reading 17 degrees.\nStation 26: morning reading 14 degrees, evening reading 18 degrees.\nStation 27: morning reading 15 degrees, evening reading 19 degrees.\nStation 28: morning reading 16 degrees, evening reading 20 degrees.\nStation 29: morning reading 17 degrees, evening reading 21 degrees.\nStation 30: morning reading 18 degrees, evening reading 16 degrees.\nStation 31: morning reading 19 degrees, evening reading 17 degrees.\nStation 32: morning reading 12 degrees, evening reading 18 degrees.\nStation 33: morning reading 13 degrees, evening reading 19 degrees.\nStation 34: morning reading 14 degrees, evening reading 20 degrees.\nStation 35: morning reading 15 degrees, evening reading 21 degrees.\nStation 36: morning reading 16 degrees, evening reading 16 degrees.\nStation 37: morning reading 17 degrees, evening reading 17 degrees.\nStation 38: morning reading 18 degrees, evening reading 18 degrees.\nStation 39: morning reading 19 degrees, evening reading 19 degrees.\nStation 40: morning reading 12 degrees, evening reading 20 degrees.\nStation 41: morning reading 13 degrees, evening reading 21 degrees.\nStation 42: morning reading 14 degrees, evening reading 16 degrees.\nStation 43: morning reading 15 degrees, evening reading 17 degrees.\nStation 44: morning reading 16 degrees, evening reading 18 degrees.\nStation 45: morning reading 17 degrees, evening reading 19 degrees.\nStation 46: morning reading 18 degrees, evening reading 20 degrees.\nStation 47: morning reading 19 degrees, evening reading 21 degrees.\nStation 48: morning reading 12 degrees, evening reading 16 degrees.\nWhich station appears last? Answer with its number only.",
+      "max_tokens": 8
+    },
+    {
+      "id": "short-a",
+      "arrival_ms": 50,
+      "prompt": "What is 3 plus 4? Answer with the number only.",
+      "max_tokens": 8
+    },
+    {
+      "id": "short-b",
+      "arrival_ms": 100,
+      "prompt": "Name three primary colours.",
+      "max_tokens": 16
+    },
+    {
+      "id": "short-c",
+      "arrival_ms": 150,
+      "prompt": "Name the capital of France.",
+      "max_tokens": 8
+    }
+  ]
+}

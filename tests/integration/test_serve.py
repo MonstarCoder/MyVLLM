@@ -59,6 +59,16 @@ class OnlineGenerationTest(TinyModelTestCase, unittest.IsolatedAsyncioTestCase):
                 response = await self.client.post(endpoint, json={field: value})
             self.assertEqual(response.status, 400)
 
+        messages = [{"role": "user", "content": "ab"}]
+        base = {"messages": messages, "max_tokens": 1, "stream_options": {"include_usage": True}}
+        invalid = await self.client.post("/v1/chat/completions", json=base)
+        self.assertEqual(invalid.status, 400)
+        response = await self.client.post("/v1/chat/completions", json={**base, "stream": True})
+        frames = (await response.text()).strip().split("\n\n")
+        usage = json.loads(frames[-2].removeprefix("data: "))
+        self.assertEqual(frames[-1], "data: [DONE]")
+        self.assertEqual(usage["choices"], [])
+        self.assertEqual(usage["usage"], {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3})
         for path, params in (
             ("/generate", {"prompt": "ab", "max_new_tokens": 3}),
             ("/v1/chat/completions", {"model": "tiny", "messages": [{"role": "user", "content": "ab"}], "max_tokens": 3}),
