@@ -62,13 +62,19 @@ def normalize(x: Tensor, eps: float) -> Tensor:
 
 
 class RMSNorm(nn.Module):
-    def __init__(self, size, eps):
+    def __init__(self, size, eps, *, group_size=None):
         super().__init__()
         self.weight = nn.Parameter(torch.zeros(size))
         self.eps = eps
+        self.group_size = group_size
 
     def forward(self, x):
-        return (normalize(x, self.eps) * (1 + self.weight.float())).to(x.dtype)
+        if self.group_size is None:
+            normed = normalize(x, self.eps)
+        else:
+            groups = x.unflatten(-1, (-1, self.group_size))
+            normed = normalize(groups, self.eps).flatten(-2)
+        return (normed * (1 + self.weight.float())).to(x.dtype)
 
 
 class GatedAttention(nn.Module):

@@ -14,6 +14,7 @@
 | [Native MTP](engine/native-mtp.md) | 位置 p 的 hidden 配哪一个 token？猜错后怎样恢复草稿层的 KV？ |
 | [DFlash2 Block Drafting](engine/dflash2.md) | 多个 MASK 怎样并行得到候选？部分拒绝后下一块读哪些目标层特征？ |
 | [DecoderLayer、full attention 与 GDN](models/model-forward.md) | 一个 token 经过哪些运算？追加 KV 要搬多少字节？KV 和 GDN 的跨块状态各用什么精度？ |
+| [Qwen4 Gated Residual](models/qwen4-residual.md) | 一个子层如何从四路 residual 读出一个向量，并把结果写回四路？ |
 | [Decode CUDA Graph](engine/decode-cuda-graph.md) | 哪些运算适合捕获？为什么填充行不会修改真实请求的缓存？ |
 | [Tensor Parallel MLP](models/tensor-parallel-mlp.md) | 三个矩阵该沿哪一维切？为什么只需一次 all-reduce？ |
 | [Tensor Parallel Attention](models/tensor-parallel-attention.md) | 哪些 query 共享 KV？两个 rank 怎样保留各自的 KV 并还原输出？ |
