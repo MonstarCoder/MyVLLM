@@ -25,6 +25,7 @@ MyVLLM 是面向 **Qwen3.8-27B 纯文本生成**的推理引擎，以 GPU 为主
 - [x] **增量 decode** — 同一序列逐 token 解码与整段重算对齐，覆盖gated attention 和 GDN 的 conv state、recurrent state更新。[分块与整段对齐测试](tests/integration/test_generation.py)
 - [ ] **Qwen4-35B-A3B 纯文本推理** — 加载官方 FP8 checkpoint 的文本主干，接入 GDN、Qwen Sparse Attention（QSA）、n-gram embedding、Gated Residual 和 MoE。用相同权重和 token 对照 Transformers 的整段 prefill、Chunked Prefill 和逐 token decode logits，记录数值误差。覆盖 n-gram 跨块以及 QSA 需要筛选历史分组的输入。[接入与验收说明](docs/models/model-forward.md#qwen4-35b-a3b-接入计划)
   - [x] **Gated Residual 模块** — 用官方 FP8 checkpoint 中保留的 BF16 权重，对照两类子层的读写门及最终 output mixer。[原理与实测](docs/models/qwen4-residual.md)
+  - [x] **BF16 MoE 单层对照** — 用真实权重验证 top-8 路由、routed experts 合并及 shared expert 门控。[原理与实测](docs/models/qwen4-moe.md)
 - [x] **离线生成与采样** — 支持文本和 token ID 输入；验证 greedy、temperature、top-k、top-p，以及 EOS 和最大输出长度。[Sampler 原理与复现](docs/engine/sampling.md)
 
 ### 缓存
