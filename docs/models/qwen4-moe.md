@@ -13,11 +13,11 @@ Qwen4-35B-A3B 每层有 256 个 routed experts 和一个 shared expert。对每�
 
 ## 权重怎样映射
 
-`load_qwen4_moe(directory, layer_index)` 仅读取这一层的 `model.language_model.layers.{i}.mlp.*` 参数。BF16 checkpoint 将 256 个专家的 gate/up 合存在 `experts.gate_up_proj`，形状是 `[256, 1024, 2048]`，down 则是 `[256, 2048, 512]`。切出某位专家后，须沿输出维把前 512 行交给 gate、后 512 行交给 up。交换二者也能通过形状检查，却会把 SiLU 用在错误的分支上。官方 FP8 checkpoint 按专家和投影分别存储权重及 scale，需要单独实现加载和计算。[BF16 索引](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/model.safetensors.index.json) · [FP8 索引](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/blob/main/model.safetensors.index.json)
+`load_qwen4_moe(directory, layer_index)` 仅读取这一层的 `model.language_model.layers.{i}.mlp.*` 参数。BF16 checkpoint 将 256 个专家的 gate/up 合存在 `experts.gate_up_proj`，形状是 `[256, 1024, 2048]`，down 则是 `[256, 2048, 512]`。切出某位专家后，须沿输出维把前 512 行交给 gate、后 512 行交给 up。交换二者也能通过形状检查，却会把 SiLU 用在错误的分支上。同一入口也支持官方 FP8 checkpoint，按专家和投影读取权重及 scale。[BF16 索引](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/model.safetensors.index.json) · [FP8 索引](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/blob/main/model.safetensors.index.json)
 
 ## 复现与实测
 
-第一条命令使用小尺寸 checkpoint，覆盖两行共享同一专家、某个专家无输入、top-k 权重归一化开关，以及 shared expert 门控。第二条命令需要本地官方 **BF16** checkpoint 和带 Qwen4 的 Transformers（本次使用 5.27.0）。
+第一条命令使用小尺寸未量化和 FP8 checkpoint，覆盖两行共享同一专家、某个专家无输入、top-k 权重归一化开关，以及 shared expert 门控。第二条命令接受本地官方 BF16 或 FP8 checkpoint（FP8 的对照脚本读取官方分片索引） 和带 Qwen4 的 Transformers（本次使用 5.27.0）。
 
 ```bash
 python -m unittest tests.integration.test_qwen4_moe -v
@@ -31,4 +31,10 @@ OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 python -m scripts.compare_qwen4_moe "$MODEL_
 | 1 | 8 | 0 | 0 |
 | 8 | 57 | 0 | 0 |
 
-这项验收覆盖 BF16 单层数值计算。FP8 执行、整模 logits、跨卡 EP 和 GPU 性能分别验收。
+## FP8 权重怎样还原为矩阵
+
+官方 FP8 checkpoint 将每个 routed expert 的 gate、up、down 各自存成两个张量。以第 0 层某个 expert 的 gate 为例，`weight` 是形状为 `[512, 2048]` 的 E4M3 矩阵。`weight_scale_inv` 是 `[4, 16]` 的 FP32 网格，每个元素覆盖 128 行、128 列。第 130 行、第 256 列（从 0 起）落在网格的 `[1, 2]`。反量化时先用 FP32 计算 `float(weight[130, 256]) × weight_scale_inv[1, 2]`，再将结果转为 BF16。down 的矩阵形状为 `[2048, 512]`，其网格相应为 `[16, 4]`。[官方 FP8 配置](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/blob/96ea0a8503cae69ab63ba4710bce595e50d2998e/config.json)
+
+加载器通过完整参数名配对权重与 scale，并核对形状和 dtype。router 和 shared expert 保留 BF16。参考 forward 只为命中专家当前执行的投影临时还原 BF16 权重，常驻张量仍使用 checkpoint 精度。每次调用都会付出反量化和临时分配的代价，适合检查数值。GPU 原生 FP8 路径还需要在乘法前按输入动态量化 activation，再用对应的 scale 完成累加。[权重加载与计算](../../myvllm/models/qwen4_fp8.py)
+
+用相同命令指向 FP8 revision `96ea0a85`，对照脚本独立读取第 0 层全部 256 个专家，调用 Transformers 5.27.0 的权重反量化实现，拼回 eager MoE 的 BF16 矩阵。单 token 命中 8 个专家，8 个 token 命中 57 个专家。两组的路由 ID 和权重都一致，routed 和最终输出的最大绝对误差均为 0。单元测试另外使用跨越 128 行与列的非整块矩阵，检查尾块、跨分片 scale、错误 dtype 和缺失 scale。GPU kernel、整模 logits 和 EP 仍待验收。

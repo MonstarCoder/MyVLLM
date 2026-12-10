@@ -36,11 +36,8 @@ def read_tp_weight(name, tensor, local_shape, axis, packed_widths, rank, size, d
                    memory_format=torch.contiguous_format)
 
 
-def load_layer_weights(layer, directory, prefix, shard_axes, rank, size, device, *, packed_rows=None):
-    """Read rank-local slices. Packed rows specify consecutive segments by local width."""
-    packed_rows = packed_rows or {}
-    params = dict(layer.named_parameters())
-    names = {prefix + key for key in params}
+def layer_weight_files(directory, names):
+    """Group requested checkpoint keys by shard, with an unindexed fallback."""
     index = directory / "model.safetensors.index.json"
     if index.exists():
         mapping = json.loads(index.read_text())["weight_map"]
@@ -51,7 +48,15 @@ def load_layer_weights(layer, directory, prefix, shard_axes, rank, size, device,
             files.setdefault(directory / mapping[name], set()).add(name)
     else:
         files = {shard: names for shard in directory.glob("*.safetensors")}
+    return files
 
+
+def load_layer_weights(layer, directory, prefix, shard_axes, rank, size, device, *, packed_rows=None):
+    """Read rank-local slices. Packed rows specify consecutive segments by local width."""
+    packed_rows = packed_rows or {}
+    params = dict(layer.named_parameters())
+    names = {prefix + key for key in params}
+    files = layer_weight_files(directory, names)
     device = torch.device(device)
     weights = {}
     for shard in sorted(files):
