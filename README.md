@@ -27,6 +27,7 @@ MyVLLM 是面向 **Qwen3.8-27B 纯文本生成**的推理引擎，以 GPU 为主
   - [x] **Gated Residual 模块** — 用官方 FP8 checkpoint 中保留的 BF16 权重，对照两类子层的读写门及最终 output mixer。[原理与实测](docs/models/qwen4-residual.md)
   - [x] **BF16 MoE 单层对照** — 用真实权重验证 top-8 路由、routed experts 合并及 shared expert 门控。[原理与实测](docs/models/qwen4-moe.md)
   - [x] **FP8 MoE 权重加载** — 按 128 × 128 分块读取专家权重与 scale，保留 router 和 shared expert 的 BF16 精度。验证第 0 层反量化后的输出。[权重布局与实测](docs/models/qwen4-moe.md#fp8-权重怎样还原为矩阵)
+  - [x] **QSA indexer 单层对照** — 检查完整组选取、尾组可见性和跨 chunk 续算，逐 query 对照逻辑 token 位置。[选组原理与实测](docs/models/qwen4-qsa.md)
 - [x] **离线生成与采样** — 支持文本和 token ID 输入；验证 greedy、temperature、top-k、top-p，以及 EOS 和最大输出长度。[Sampler 原理与复现](docs/engine/sampling.md)
 
 ### 缓存
