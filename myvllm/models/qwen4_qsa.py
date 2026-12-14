@@ -9,7 +9,9 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
-from .qwen_text import RMSNorm
+from myvllm.cache.paged_kv import CPUPageView
+
+from .qwen_text import GatedAttention, RMSNorm
 from .tp_weights import load_layer_weights
 
 
@@ -19,6 +21,11 @@ class QSAIndexState:
     tail: Tensor
     capacity: int
     length: int = 0
+
+    def commit(self, tail, end):
+        if len(tail):
+            self.tail[:len(tail)].copy_(tail)
+        self.length = end
 
 
 def _rotate(x, cos, sin):
@@ -52,6 +59,12 @@ class QSAIndexer(nn.Module):
     @torch.no_grad()
     def forward(self, hidden: Tensor, state: QSAIndexState, cos: Tensor, sin: Tensor) -> Tensor:
         """Append [T,H]. RoPE tables start at position zero. Return logical IDs, padded with -1."""
+        indices, tail = self.prepare(hidden, state, cos, sin)
+        state.commit(tail, state.length + len(hidden))
+        return indices
+
+    def prepare(self, hidden, state, cos, sin, *, sparse_only=False):
+        """Stage new group keys past the committed prefix. The caller commits the tail on success."""
         start = state.length
         end = start + len(hidden)
         if hidden.ndim != 2 or not len(hidden) or end > state.capacity:
@@ -60,7 +73,7 @@ class QSAIndexer(nn.Module):
                 not 0 < cos.size(1) <= self.dim or cos.size(1) % 2):
             raise ValueError("invalid text RoPE tables")
         past_groups, old_tail = divmod(start, self.group)
-        complete, remainder = divmod(end, self.group)
+        complete = end // self.group
         # The first query that can drop a group has seen budget + group tokens.
         dense_rows = min(len(hidden), max(0, self.budget + self.group - 1 - start))
         if dense_rows == len(hidden):
@@ -74,10 +87,12 @@ class QSAIndexer(nn.Module):
             starts = slice(past_groups * self.group, complete * self.group, self.group)
             state.group_keys[past_groups:complete] = _rotate(
                 self.k_layernorm(means.to(k.dtype)), cos[starts], sin[starts])
-        counts = torch.arange(start + 1, end + 1, device=hidden.device)[:, None]
         width = min(end, self.budget + self.group - 1)
-        indices = torch.empty(len(hidden), width, device=hidden.device, dtype=torch.int32)
-        if dense_rows:
+        first = dense_rows if sparse_only else 0
+        indices = torch.empty(len(hidden) - first, width, device=hidden.device, dtype=torch.int32)
+        if not sparse_only or dense_rows < len(hidden):
+            counts = torch.arange(start + 1, end + 1, device=hidden.device)[:, None]
+        if dense_rows and not sparse_only:
             ids = torch.arange(width, device=hidden.device, dtype=torch.int32)
             indices[:dense_rows] = torch.where(ids < counts[:dense_rows], ids, -1)
         if dense_rows < len(hidden):
@@ -92,22 +107,95 @@ class QSAIndexer(nn.Module):
             groups = scores.argsort(dim=-1, descending=True, stable=True)[:, :self.budget // self.group]
             offsets = torch.arange(self.group, device=hidden.device)
             selected = groups[..., None] * self.group + offsets
-            indices[dense_rows:, :self.budget] = selected.flatten(1)
+            indices[dense_rows - first:, :self.budget] = selected.flatten(1)
             tail = visible * self.group + offsets[:-1]
-            indices[dense_rows:, self.budget:] = tail.masked_fill(tail >= visible_counts, -1)
-        if remainder:
-            state.tail[:remainder].copy_(pending[new_rows:])
-        state.length = end
-        return indices
+            indices[dense_rows - first:, self.budget:] = tail.masked_fill(tail >= visible_counts, -1)
+        return indices, pending[new_rows:]
 
 
-def load_qwen4_indexer(directory: Path, layer_index: int, *, device="cpu") -> QSAIndexer:
+def _load_qsa(directory, layer_index, cls, suffix, device):
     config = json.loads((directory / "config.json").read_text())
     cfg = SimpleNamespace(**config.get("text_config", config))
     if (cfg.model_type != "qwen4_moe_text" or not 0 <= layer_index < len(cfg.layer_types)
             or cfg.layer_types[layer_index] != "full_attention"):
         raise ValueError("expected a Qwen4 sparse attention layer")
     with torch.device("meta"):
-        indexer = QSAIndexer(cfg)
-    prefix = f"model.language_model.layers.{layer_index}.self_attn.indexer."
-    return load_layer_weights(indexer, directory, prefix, {}, 0, 1, device)
+        layer = cls(cfg)
+    prefix = f"model.language_model.layers.{layer_index}.self_attn.{suffix}"
+    return load_layer_weights(layer, directory, prefix, {}, 0, 1, device)
+
+
+def load_qwen4_indexer(directory: Path, layer_index: int, *, device="cpu") -> QSAIndexer:
+    return _load_qsa(directory, layer_index, QSAIndexer, "indexer.", device)
+
+
+class Qwen4SparseAttention(GatedAttention):
+    """Single-request reference over the same CPU page views used by the runner."""
+    def __init__(self, cfg):
+        super().__init__(cfg)
+        self.indexer = QSAIndexer(cfg)
+
+    @torch.no_grad()
+    def forward(self, hidden, state: QSAIndexState, pages: CPUPageView, cos, sin):
+        length = len(hidden)
+        start = state.length
+        if (hidden.device.type != "cpu" or not isinstance(pages, CPUPageView)
+                or sum(n for _, n in pages.prefix) != start
+                or sum(n for _, n in pages.writes) != length):
+            raise ValueError("QSA requires a CPU page reservation matching the indexer prefix and append")
+        if cos.ndim != 2 or cos.size(-1) != self.rotary_dim:
+            raise ValueError("QSA RoPE width must match the checkpoint")
+        indices, tail = self.indexer.prepare(hidden, state, cos, sin, sparse_only=True)
+        angles = (cos[start:start + length, None], sin[start:start + length, None])
+        query, gate = self.q_proj(hidden).reshape(length, -1, 2 * self.head_dim).chunk(2, dim=-1)
+        query = _rotate(self.q_norm(query), *angles)
+        key = _rotate(self.k_norm(self.k_proj(hidden).reshape(length, -1, self.head_dim)), *angles)
+        value = self.v_proj(hidden).reshape_as(key)
+        dense = length - len(indices)
+        if dense:
+            dense_pages = pages if dense == length else pages.span(0, dense)
+            context = dense_pages.attend(query[:dense], key[:dense], value[:dense])
+        if len(indices):
+            new_pages = pages if dense == 0 else pages.span(dense, len(indices))
+            new_pages.store(key[dense:], value[dense:])
+            sparse = _attend_selected(query[dense:], indices, pages)
+            context = torch.cat((context, sparse)) if dense else sparse
+        output = self.o_proj((context * gate.sigmoid()).flatten(1))
+        state.commit(tail, start + length)
+        return output
+
+
+def _attend_selected(query, indices, pages):
+    # Each logical run maps to consecutive physical slots. Build only one offset per run.
+    runs = pages.prefix + pages.writes
+    logical = 0
+    ends, offsets = [], []
+    for slot, count in runs:
+        offsets.append(slot - logical)
+        logical += count
+        ends.append(logical)
+    boundaries = indices.new_tensor(ends[:-1], dtype=torch.long)
+    deltas = indices.new_tensor(offsets, dtype=torch.long)
+    kv_heads = pages.keys.size(1)
+    output = torch.empty_like(query)
+    # Bound temporary selected K/V to eight query rows, independently of chunk length.
+    for begin in range(0, len(query), 8):
+        rows = slice(begin, begin + 8)
+        ids = indices[rows]
+        valid = ids >= 0
+        safe = torch.where(valid, ids, ids[:, :1]).long()
+        slots = safe + deltas[torch.bucketize(safe, boundaries, right=True)]
+        q = query[rows].unflatten(1, (kv_heads, -1))
+        keys = pages.keys[slots].to(q.dtype)
+        scores = torch.einsum("rhgd,rshd->rhgs", q, keys) * (q.size(-1) ** -0.5)
+        scores.masked_fill_(~valid[:, None, None], -torch.inf)
+        weights = scores.softmax(-1, dtype=torch.float32).to(q.dtype)
+        values = pages.values[slots].to(q.dtype)
+        output[rows] = torch.einsum("rhgs,rshd->rhgd", weights, values).flatten(1, 2)
+    return output
+
+
+def load_qwen4_attention(directory: Path, layer_index: int, *, device="cpu") -> Qwen4SparseAttention:
+    if torch.device(device).type != "cpu":
+        raise ValueError("QSA paged attention currently requires CPU page views")
+    return _load_qsa(directory, layer_index, Qwen4SparseAttention, "", device)
