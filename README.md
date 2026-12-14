@@ -30,6 +30,7 @@ MyVLLM 是面向 **Qwen3.8-27B 纯文本生成**的推理引擎，以 GPU 为主
   - [x] **QSA indexer 单层对照** — 检查完整组选取、尾组可见性和跨 chunk 续算，逐 query 对照逻辑 token 位置。[选组原理与实测](docs/models/qwen4-qsa.md)
   - [x] **QSA 分页 Attention 单层对照** — 按逻辑位置从物理页读取 K/V，验证整段、跨筛选边界的分块及单 token decode 输出。[映射与数值误差](docs/models/qwen4-qsa.md#主-attention-如何读取分页-kv)
   - [x] **PLE 单层对照** — 按 bigram 和 trigram 查分片 embedding，验证跨 chunk 的哈希、短卷积状态与四路 residual 输出。[原理与实测](docs/models/qwen4-ple.md)
+  - [x] **GDN decoder 整层对照** — 串联可选 PLE、GDN、两次 Gated Residual 读写和 MoE。用第 2 层真实权重验证整段、分块输出与续算状态。[调用链与实测](docs/models/qwen4-gdn-decoder.md)
 - [x] **离线生成与采样** — 支持文本和 token ID 输入；验证 greedy、temperature、top-k、top-p，以及 EOS 和最大输出长度。[Sampler 原理与复现](docs/engine/sampling.md)
 
 ### 缓存

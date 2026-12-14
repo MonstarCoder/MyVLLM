@@ -154,18 +154,19 @@ class GatedAttention(nn.Module):
 
 
 class DeltaNorm(nn.Module):
-    def __init__(self, size, eps):
+    def __init__(self, size, eps, gate_activation=F.silu):
         super().__init__()
         self.weight = nn.Parameter(torch.ones(size))
+        self.gate_activation = gate_activation
         self.eps = eps
 
     def forward(self, x, gate):
         scaled = normalize(x, self.eps).to(x.dtype) * self.weight
-        return (scaled * F.silu(gate.float())).to(x.dtype)
+        return (scaled * self.gate_activation(gate.float())).to(x.dtype)
 
 
 class GatedDeltaNet(nn.Module):
-    def __init__(self, cfg, *, head_partitions=1):
+    def __init__(self, cfg, *, head_partitions=1, gate_activation=F.silu):
         super().__init__()
         self.fla = None
         self.key_dim = cfg.linear_key_head_dim
@@ -183,7 +184,7 @@ class GatedDeltaNet(nn.Module):
                                 groups=channels, bias=False)
         self.A_log = nn.Parameter(torch.zeros(self.value_heads))
         self.dt_bias = nn.Parameter(torch.ones(self.value_heads))
-        self.norm = DeltaNorm(self.value_dim, cfg.rms_norm_eps)
+        self.norm = DeltaNorm(self.value_dim, cfg.rms_norm_eps, gate_activation)
         self.out_proj = nn.Linear(value_size, cfg.hidden_size, bias=False)
 
     def unit_heads(self, x):
