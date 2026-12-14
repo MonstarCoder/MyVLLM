@@ -1,0 +1,81 @@
+# Qwen4 的 QSA decoder 与首组四层
+
+Qwen4-35B-A3B 的第 4 层（`layer_index=3`）接收前三个 GDN 层传下来的四路 residual。一次调用接收本轮的 `[T, 8192]`、本请求这一层的 indexer 状态、预留的 KV 页和从绝对位置 0 开始的文本 RoPE 表。输出仍是 `[T, 8192]`。token ID 只在前面的 PLE 层查表，QSA 层直接读取 residual。[整层入口](../../myvllm/models/qwen4_decoder.py) · [QSA 选组与分页寻址](qwen4-qsa.md)
+
+## 为什么要等 MoE 成功才更新 indexer 长度
+
+Attention mixer 从四路 residual 读出 `[T, 2048]`，并保留四路写门。QSA 把本轮 K/V 写入预留位置，读取选中的历史，返回 Attention 更新和待提交的尾组。更新按门写回四路。MLP mixer 从新 residual 重新读出 MoE 的输入，MoE 输出再按第二组门写回。两类 decoder 共用这两次写回的实现。[Gated Residual](qwen4-residual.md) · [MoE 路由](qwen4-moe.md)
+
+```mermaid
+sequenceDiagram
+    participant C as 调用方
+    participant P as PagedKVCache
+    participant D as QSA decoder
+    participant A as QSA Attention
+    C->>P: reserve 本轮逻辑位置
+    P-->>C: 本层的 CPUPageView
+    C->>D: residual、state、pages、cos、sin
+    D->>A: prepare 本轮 hidden
+    A->>P: 写入新 K/V，读取可见位置
+    A-->>D: Attention 更新、待提交尾组
+    D->>D: 写回 Attention，计算并写回 MoE
+    D->>D: 提交 indexer 尾组与长度
+    D-->>C: 下一层的 residual
+    C->>P: 正常退出 reserve
+```
+
+例如已处理 3 个 token，本轮追加第 4 个。第一组随之完整，QSA 可以把新的 group key 写到预留数组的第 0 行。若 MoE 随后抛错，旧长度仍为 3，旧尾组仍含前 3 个 token。第 0 行还不可见。分页预留遇异常回滚，重试只需覆盖本轮 group key 和 K/V 槽。提前把长度改为 4，会使 indexer 误以为第一组已经提交，与重试拿到的 3-token KV 前缀不一致。延后提交只暂存新尾组，无需复制整个前缀。这里的提交边界是一层；首组实验中，QSA 恰好位于最后一层。[状态更新](../../myvllm/models/qwen4_qsa.py) · [失败重试与请求隔离测试](../../tests/integration/test_qwen4_qsa_layer.py)
+
+## 用第 2052 个 token 验证稀疏路径
+
+对照固定官方 FP8 revision `96ea0a85` 的第 4 层，使用 Transformers 5.27.0 eager、固定随机种子 42 和 2053 行 BF16 residual。同分时两边都优先选较早的组。MyVLLM 每页 256 个位置，物理页顺序反转。第 2052 个 token 看到 513 个完整组，首次需要筛成 512 组。第 2053 个 token 单独 decode，还要看到自己所在的未满组。[实验脚本](../../scripts/compare_qwen4_qsa_layer.py) · [官方模型配置](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/blob/96ea0a8503cae69ab63ba4710bce595e50d2998e/config.json)
+
+脚本按物理地址取出每次新增的 K/V，按逻辑位置和 Transformers 的 KV 比较，同时核对完整 group keys、尾组和已提交长度。这些已提交的缓存内容在两种切法的每次调用后均逐元素相同。下表按 token 计算 residual 差值的 L2 范数与参考 residual 范数之比，对所有 token 取最大值。两种切法也直接互比，逐 token 阈值均为 2%。
+
+| 执行方式 | 对照 Transformers 的最大绝对误差 | 对照 Transformers 的最大逐 token 相对 L2 |
+|---|---:|---:|
+| 整段 2053 个 token | 0.09375 | 1.89436% |
+| 分块 3、2045、4、1 个 token | 0.09375 | 1.89694% |
+| 最后一次单 token decode | 0 | 0% |
+
+两种切法的整层输出之间，最大逐 token 相对 L2 为 1.64564%。表中误差衡量两条路径经过 Attention 和 MoE 后的最终 residual，不能据此单独确定某个子层的误差来源。
+
+## 首组的状态由哪一层持有
+
+输入 token 先查主 embedding 表，每行 2048 维。把同一行依次复制到四路作为初始 residual。之后只向下一层传 residual；token ID 随请求保留，供第 2 层 PLE 使用。每层跨 chunk 的状态则由原层续用。
+
+| 层索引 | 当前层计算 | 同一请求下次带回的状态 |
+|---|---|---|
+| 0 | GDN → MoE | 第 0 层的卷积历史与 recurrent memory |
+| 1 | PLE → GDN → MoE | 第 1 层的 GDN 状态，加 PLE token 与卷积历史 |
+| 2 | GDN → MoE | 第 2 层的卷积历史与 recurrent memory |
+| 3 | QSA → MoE | 第 3 层的 indexer 状态与该层分页 K/V |
+
+首组实验从 checkpoint 读取实际 token embedding。两边各自把本层输出传给下一层，在每层出口比较 residual。这样后续层保留前面传下来的误差。15 个输入含重复片段和 EOS，也与 PLE 实验命中的表行一致。长上下文的选组边界由上面的 2053-token 实验覆盖。[首组对照脚本](../../scripts/compare_qwen4_first_group.py) · [GDN 整层与 PLE](qwen4-gdn-decoder.md)
+
+### 四层串联的实测差异
+
+表中是每个出口的最大逐 token 相对 L2。“相同入口”让 MyVLLM 从 Transformers 的本层输入冷启动，独立重算该层。最后一行统计整段串联时，有多少 token 的 top-8 专家集合不同，忽略集合内的顺序。
+
+| 对照 Transformers | 第 1 层 GDN | 第 2 层 PLE + GDN | 第 3 层 GDN | 第 4 层 QSA |
+|---|---:|---:|---:|---:|
+| 整段串联 | 0.252% | 4.406% | 10.031% | 11.746% |
+| 分块串联 | 0.175% | 4.507% | 8.107% | 11.299% |
+| 相同入口，逐层整段重算 | 0.252% | 4.665% | 0.096% | 4.566% |
+| 整段串联中 top-8 集合不同的 token 数（共 15 个） | 0 | 1 | 2 | 4 |
+
+top-8 路由有离散的选择边界。哪怕两个分数很接近，第 8 名和第 9 名交换也会改变参与加权的专家。相同入口重算后，第 3 层的最大误差从 10.031% 降至 0.096%，说明这一层的上游输入差异影响很大。第 2、4 层即使拿到同一输入，仍各有 1 个 token 的 top-8 集合不同。
+
+为检验路由对误差的贡献，脚本用相同入口和全新状态再次运行这两层，只在 routed experts 入口替换为 Transformers 的专家 ID 和路由权重。第 2 层的误差从 4.665% 降到 **0.124%**，第 4 层从 4.566% 降到 **0.441%**。这说明路由决策及其权重放大了这组样本的偏差。要区分上游 hidden 的舍入与第 8、9 名的分数差，还需要检查发生分歧的 token 的 router logits。验收只使用两边各自算出的自然路由。
+
+对同一个实现比较整段与分块，最后一层的最大逐 token 相对 L2 在 MyVLLM 是 13.340%，在 Transformers 是 10.477%。因此必须同时记录参考实现自身对切块的敏感度。这组真实 embedding 对照超出了单层实验沿用的 2% 阈值，首组保留为待验收。脚本输出两种切法及路由统计后返回非零。整模 logits 和生成质量仍需单独验证。
+
+## 复现
+
+`MODEL_DIR` 指向含官方配置、权重分片及其索引的 checkpoint。两条真实权重实验均使用 CPU 数值参考路径。第一条测试使用小尺寸 checkpoint，注入 MoE 错误后更换输入重试，并检查相邻请求的输出。
+
+```bash
+python -m unittest tests.integration.test_qwen4_qsa_layer -v
+OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 python -m scripts.compare_qwen4_qsa_layer "$MODEL_DIR" --layer 3
+OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 python -m scripts.compare_qwen4_first_group "$MODEL_DIR"
+```

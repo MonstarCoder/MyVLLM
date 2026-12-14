@@ -18,6 +18,7 @@
 | [Qwen4 QSA indexer 与分页 Attention](models/qwen4-qsa.md) | 第 2052 个 token 怎样从 513 个完整组里选出 512 组，再从物理页读取 K/V？ |
 | [Qwen4 n-gram embedding](models/qwen4-ple.md) | 跨 chunk 后怎样找到相同的 16 行 embedding，并延续短卷积？ |
 | [Qwen4 GDN decoder layer](models/qwen4-gdn-decoder.md) | 第 2 层如何串起 PLE、GDN 和 MoE，跨 chunk 应带回哪些状态？ |
+| [Qwen4 QSA decoder 与首组四层](models/qwen4-qsa-decoder.md) | QSA 应在何时提交缓存？同一请求的四层怎样逐块续算？ |
 | [Qwen4 MoE](models/qwen4-moe.md) | 多个 token 怎样共用专家，并把加权结果合回原行？ |
 | [Decode CUDA Graph](engine/decode-cuda-graph.md) | 哪些运算适合捕获？为什么填充行不会修改真实请求的缓存？ |
 | [Tensor Parallel MLP](models/tensor-parallel-mlp.md) | 三个矩阵该沿哪一维切？为什么只需一次 all-reduce？ |

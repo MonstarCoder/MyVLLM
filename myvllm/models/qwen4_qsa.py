@@ -137,6 +137,12 @@ class Qwen4SparseAttention(GatedAttention):
 
     @torch.no_grad()
     def forward(self, hidden, state: QSAIndexState, pages: CPUPageView, cos, sin):
+        output, tail = self.prepare(hidden, state, pages, cos, sin)
+        state.commit(tail, state.length + len(hidden))
+        return output
+
+    def prepare(self, hidden, state: QSAIndexState, pages: CPUPageView, cos, sin):
+        """Write reserved KV and stage index entries. Caller commits after its final sublayer."""
         length = len(hidden)
         start = state.length
         if (hidden.device.type != "cpu" or not isinstance(pages, CPUPageView)
@@ -160,9 +166,7 @@ class Qwen4SparseAttention(GatedAttention):
             new_pages.store(key[dense:], value[dense:])
             sparse = _attend_selected(query[dense:], indices, pages)
             context = torch.cat((context, sparse)) if dense else sparse
-        output = self.o_proj((context * gate.sigmoid()).flatten(1))
-        state.commit(tail, start + length)
-        return output
+        return self.o_proj((context * gate.sigmoid()).flatten(1)), tail
 
 
 def _attend_selected(query, indices, pages):

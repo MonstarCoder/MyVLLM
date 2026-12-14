@@ -1,4 +1,4 @@
-"""Single-request Qwen4 linear-attention decoder layer, including its optional PLE."""
+"""Single-request Qwen4 text decoder layers."""
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -9,9 +9,11 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from myvllm.cache.gdn_pool import DeltaState
+from myvllm.cache.paged_kv import CPUPageView
 
 from .qwen4_moe import load_qwen4_moe
 from .qwen4_ple import PLEState, load_qwen4_ple
+from .qwen4_qsa import QSAIndexState, load_qwen4_attention
 from .qwen4_residual import load_qwen4_residual
 from .qwen_text import GatedDeltaNet
 from .tp_weights import load_layer_weights
@@ -23,13 +25,25 @@ class Qwen4GDNState:
     ple: PLEState | None
 
 
-class Qwen4GDNDecoderLayer(nn.Module):
-    def __init__(self, linear_attn, attn_residual, mlp, mlp_residual, ple=None):
+class _Qwen4DecoderLayer(nn.Module):
+    def __init__(self, attn_residual, mlp, mlp_residual):
         super().__init__()
-        self.linear_attn = linear_attn
         self.attn_hyper_connection = attn_residual
         self.mlp = mlp
         self.mlp_hyper_connection = mlp_residual
+
+    def finish(self, residual, update, gates):
+        residual = self.attn_hyper_connection.inject(residual, update, gates)
+        x, gates = self.mlp_hyper_connection(residual)
+        return self.mlp_hyper_connection.inject(residual, self.mlp(x), gates)
+
+
+class Qwen4GDNDecoderLayer(_Qwen4DecoderLayer):
+    layer_type = "linear_attention"
+
+    def __init__(self, linear_attn, attn_residual, mlp, mlp_residual, ple=None):
+        super().__init__(attn_residual, mlp, mlp_residual)
+        self.linear_attn = linear_attn
         self.ple = ple
 
     @torch.inference_mode()
@@ -45,10 +59,7 @@ class Qwen4GDNDecoderLayer(nn.Module):
             residual, ple_state = self.ple(residual, token_ids, state.ple if state else None)
         x, gates = self.attn_hyper_connection(residual)
         update, gdn = self.linear_attn(x, positions=None, state=state.gdn if state else None)
-        residual = self.attn_hyper_connection.inject(residual, update, gates)
-        x, gates = self.mlp_hyper_connection(residual)
-        residual = self.mlp_hyper_connection.inject(residual, self.mlp(x), gates)
-        return residual, Qwen4GDNState(gdn, ple_state)
+        return self.finish(residual, update, gates), Qwen4GDNState(gdn, ple_state)
 
 
 def load_qwen4_gdn_layer(directory: Path, layer_index: int) -> Qwen4GDNDecoderLayer:
@@ -73,4 +84,31 @@ def load_qwen4_gdn_layer(directory: Path, layer_index: int) -> Qwen4GDNDecoderLa
         mlp=load_qwen4_moe(directory, layer_index),
         mlp_residual=load_qwen4_residual(directory, "mlp", layer_index=layer_index),
         ple=load_qwen4_ple(directory, layer_index) if layer_index + 1 in ple_layers else None,
+    ).eval()
+
+
+class Qwen4QSADecoderLayer(_Qwen4DecoderLayer):
+    layer_type = "full_attention"
+
+    def __init__(self, self_attn, attn_residual, mlp, mlp_residual):
+        super().__init__(attn_residual, mlp, mlp_residual)
+        self.self_attn = self_attn
+
+    @torch.inference_mode()
+    def forward(self, residual: Tensor, state: QSAIndexState, pages: CPUPageView,
+                cos: Tensor, sin: Tensor) -> Tensor:
+        x, gates = self.attn_hyper_connection(residual)
+        update, tail = self.self_attn.prepare(x, state, pages, cos, sin)
+        output = self.finish(residual, update, gates)
+        state.commit(tail, state.length + len(residual))
+        return output
+
+
+def load_qwen4_qsa_layer(directory: Path, layer_index: int) -> Qwen4QSADecoderLayer:
+    """Load one paged QSA decoder from a BF16 or FP8 text checkpoint on CPU."""
+    return Qwen4QSADecoderLayer(
+        self_attn=load_qwen4_attention(directory, layer_index),
+        attn_residual=load_qwen4_residual(directory, "attn", layer_index=layer_index),
+        mlp=load_qwen4_moe(directory, layer_index),
+        mlp_residual=load_qwen4_residual(directory, "mlp", layer_index=layer_index),
     ).eval()
