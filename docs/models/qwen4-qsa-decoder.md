@@ -66,9 +66,26 @@ sequenceDiagram
 
 top-8 路由有离散的选择边界。哪怕两个分数很接近，第 8 名和第 9 名交换也会改变参与加权的专家。相同入口重算后，第 3 层的最大误差从 10.031% 降至 0.096%，说明这一层的上游输入差异影响很大。第 2、4 层即使拿到同一输入，仍各有 1 个 token 的 top-8 集合不同。
 
-为检验路由对误差的贡献，脚本用相同入口和全新状态再次运行这两层，只在 routed experts 入口替换为 Transformers 的专家 ID 和路由权重。第 2 层的误差从 4.665% 降到 **0.124%**，第 4 层从 4.566% 降到 **0.441%**。这说明路由决策及其权重放大了这组样本的偏差。要区分上游 hidden 的舍入与第 8、9 名的分数差，还需要检查发生分歧的 token 的 router logits。验收只使用两边各自算出的自然路由。
+为检验路由对误差的贡献，脚本用相同入口和全新状态再次运行这两层，只在 routed experts 入口替换为 Transformers 的专家 ID 和路由权重。第 2 层的误差从 4.665% 降到 **0.124%**，第 4 层从 4.566% 降到 **0.441%**。这说明路由决策及其权重放大了这组样本的偏差。下面沿这两个位置检查 router 输入和第 8、9 名的分数差。验收只使用两边各自算出的自然路由。
 
 对同一个实现比较整段与分块，最后一层的最大逐 token 相对 L2 在 MyVLLM 是 13.340%，在 Transformers 是 10.477%。因此必须同时记录参考实现自身对切块的敏感度。这组真实 embedding 对照超出了单层实验沿用的 2% 阈值，首组保留为待验收。脚本输出两种切法及路由统计后返回非零。整模 logits 和生成质量仍需单独验证。
+
+### 同一层入口为什么会选到不同的专家
+
+“同一层入口”固定的是 decoder 开始时的四路 residual。router 实际读取的是 Attention 写回后、经过 MLP mixer 的 2048 维 hidden。为了区分两者，在同一条 15-token 整段输入上，分别记录两个实现自然产生的 hidden 和 logits，再交换 hidden 重跑两个 router。对第 2、4 层，无论输入取自哪边，全部 15 行的 logits、专家 ID 和归一化路由权重都逐元素相同。[追踪实现](../../scripts/qwen4_router_trace.py) · [MoE 路由](../../myvllm/models/qwen4_moe.py)
+
+两处出现分歧的位置均从 0 计数。从开头到该位置，Attention mixer 的输入 residual、读出的 hidden 和四路写门逐元素相同。第一个观测到差异的边界在 Attention 写回后。下表的相对 L2 只计算发生分歧的那一行，最后两列使用进入 softmax 前的 BF16 logits。
+
+| 层与 token | 写回后 residual 相对 L2 | router 输入相对 L2 | MyVLLM 第 8 / 9 名分数 | Transformers 第 8 / 9 名分数 |
+|---|---:|---:|---|---|
+| 第 2 层，位置 10，ID 29 | 0.00396% | 0.08005% | −4.34375 / −4.34375 | −4.34375 / −4.34375 |
+| 第 4 层，位置 1，ID 13 | 0.14637% | 0.34322% | −4.46875 / −4.46875 | −4.46875 / −4.5 |
+
+第 2 层已有 6 个专家分数更高，剩余 2 个名额由专家 12、109、222 并列竞争。两边都选了 12，MyVLLM 还选了 109，Transformers 选了 222。两边这一整行 logits 存在差异，边界处这三个分数却都相同。只看第 8 名的分数会漏掉这次换人。
+
+第 4 层同样剩 2 个名额。专家 186 的 logit 在 MyVLLM 为 −4.46875，与 41、238 并列。在 Transformers 为 −4.5，低一个 BF16 间隔。两个实现都选了 238，另一个位置分别给了 186 和 41。路由先计算 BF16 logits，再用 FP32 做 softmax。已经相等的 logits 经过同一次 softmax 依然相等。
+
+最后单独把这两行各自的 router hidden 和同一份 checkpoint 权重转成 FP32，重算线性投影。在第 2 层，两边的第 8、9 名变为 12、222。在第 4 层，两边的第 8、9 名为 41、186。两处的完整 top-8 集合在 FP32 投影下也分别一致。这个观测只覆盖这两行的 router 投影。上表和四层验收均使用原有 BF16 路由，差异最早出现在哪个 Attention 算子内部仍需单独检查。
 
 ## 复现
 
@@ -77,5 +94,5 @@ top-8 路由有离散的选择边界。哪怕两个分数很接近，第 8 名�
 ```bash
 python -m unittest tests.integration.test_qwen4_qsa_layer -v
 OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 python -m scripts.compare_qwen4_qsa_layer "$MODEL_DIR" --layer 3
-OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 python -m scripts.compare_qwen4_first_group "$MODEL_DIR"
+OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 python -m scripts.compare_qwen4_first_group "$MODEL_DIR" --trace-router
 ```

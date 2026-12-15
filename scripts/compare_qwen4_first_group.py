@@ -13,6 +13,7 @@ from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeTextRotaryE
 from myvllm.cache.paged_kv import PagedKVCache
 from myvllm.models.qwen4_decoder import load_qwen4_gdn_layer, load_qwen4_qsa_layer
 from scripts.qwen4_decoder_reference import max_row_error, reference_decoder
+from scripts.qwen4_router_trace import capture_router_path, report_router_boundary
 
 
 def save_routes(storage, i):
@@ -39,6 +40,8 @@ def isolated_forward(layer, i, residual, ids, model, cos, sin):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path)
+    parser.add_argument("--trace-router", action="store_true",
+                        help="trace same-input disagreements at the expert selection boundary")
     args = parser.parse_args()
     cfg = Qwen4MoeTextConfig.from_pretrained(args.model, local_files_only=True)
     cfg._attn_implementation = cfg._experts_implementation = "eager"
@@ -55,6 +58,9 @@ def main():
     for i, (layer, ref) in enumerate(zip(layers, oracle)):
         layer.mlp.experts.register_forward_pre_hook(save_routes(routes, i))
         ref.mlp.experts.register_forward_pre_hook(save_routes(reference_routes, i))
+
+    if args.trace_router:
+        traces = [(capture_router_path(layer), capture_router_path(ref)) for layer, ref in zip(layers, oracle)]
 
     whole = reference_whole = None
     passed = True
@@ -91,6 +97,9 @@ def main():
                         isolated_route_changes.append(different_top8(routes[i], reference_routes[i]))
                         same_input_errors.append(max_row_error(isolated, expected[0]))
                         if isolated_route_changes[-1]:
+                            if args.trace_router:
+                                report_router_boundary(i, ids, layer.mlp, oracle[i].mlp, *traces[i],
+                                                       routes[i], reference_routes[i])
                             # Diagnostic only. Keep the hidden input, substitute oracle IDs and weights.
                             def fixed_routes(module, args):
                                 return args[0], *reference_routes[i]
