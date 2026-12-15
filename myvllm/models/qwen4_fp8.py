@@ -4,11 +4,13 @@ from safetensors import safe_open
 from torch import nn
 from torch.nn import functional as F
 
+from .qwen4_linear import row_linear
 from .tp_weights import layer_weight_files
 
 
 class BlockFP8Linear(nn.Module):
     block = 128
+    stable = False
 
     def __init__(self, inputs: int, outputs: int):
         super().__init__()
@@ -24,7 +26,8 @@ class BlockFP8Linear(nn.Module):
             values = F.pad(values, (0, padded_cols - cols, 0, padded_rows - rows))
         blocks = values.view(self.weight_scale_inv.size(0), self.block, -1, self.block)
         blocks.mul_(self.weight_scale_inv[:, None, :, None])
-        return F.linear(x, values[:rows, :cols].to(x.dtype))
+        project = row_linear if self.stable else F.linear
+        return project(x, values[:rows, :cols].to(x.dtype))
 
 
 class FP8Expert(nn.Module):

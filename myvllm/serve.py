@@ -155,35 +155,28 @@ def create_app(engine, tokenizer, model_name, context_limit, eos_ids):
 
 
 def main():
-    import torch
-    from transformers import AutoConfig, AutoTokenizer
+    from myvllm.checkpoint import TextCheckpoint, checkpoint_eos_ids
     from myvllm.engine import Engine
-    from myvllm.generate import checkpoint_eos_ids
-    from myvllm.models.loader import load_text_model
-    from myvllm.runner import TorchRunner
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path)
-    parser.add_argument("--model-name", default="Qwen3.8-27B")
+    parser.add_argument("--model-name", help="override the model ID inferred from the checkpoint")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", default=8000, type=int)
     parser.add_argument("--context-limit", type=int, default=4096)
     parser.add_argument("--token-budget", type=int, default=256)
+    parser.add_argument("--qwen4-tokenwise", action="store_true",
+                        help="run Qwen4 CPU one row at a time for chunk consistency checks (slow)")
     parser.add_argument("--device", choices=("cpu", "cuda"))
     args = parser.parse_args()
     if min(args.context_limit, args.token_budget) < 1 or not 1 <= args.port <= 65535:
         parser.error("invalid context limit, token budget, or port")
-    device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
-    tokenizer = AutoTokenizer.from_pretrained(args.model, local_files_only=True)
-    tokenizer.get_chat_template()
-    cfg = AutoConfig.from_pretrained(args.model, local_files_only=True).get_text_config()
-    limit = min(args.context_limit, cfg.max_position_embeddings)
-    model = load_text_model(args.model, device=device)
-    runner = TorchRunner(model, tokenizer_vocab_size=len(tokenizer), max_cache_tokens=limit)
-    limit = min(limit, runner.kv_capacity.num_blocks * runner.kv_capacity.block_size)
+    checkpoint = TextCheckpoint(args.model, tokenwise=args.qwen4_tokenwise)
+    device = checkpoint.device(args.device, parser)
+    runner, tokenizer, limit = checkpoint.chat_runner(device, args.context_limit)
     eos_ids = checkpoint_eos_ids(args.model, tokenizer)
     engine = Engine(runner, token_budget=args.token_budget, eos_ids=eos_ids)
-    web.run_app(create_app(engine, tokenizer, args.model_name, limit, eos_ids),
+    web.run_app(create_app(engine, tokenizer, args.model_name or checkpoint.name, limit, eos_ids),
                 host=args.host, port=args.port, handler_cancellation=True)
 
 

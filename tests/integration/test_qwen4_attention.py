@@ -70,3 +70,57 @@ class Qwen4AttentionTest(unittest.TestCase):
             torch.testing.assert_close(torch.cat(parts), expected)
             for buf, original in zip((peer_pages.keys, peer_pages.values), before):
                 torch.testing.assert_close(buf[peer_slots], original)
+
+    def test_dense_bf16_rounding_on_fragmented_prefix_and_multiple_tiles(self):
+        import torch
+        from myvllm.cache.paged_kv import CPUPageView
+        from myvllm.models.qwen4_qsa import _attend_dense
+
+        rng = torch.Generator().manual_seed(421)
+        q = torch.randn(259, 4, 8, generator=rng).bfloat16()
+        k, v = (torch.randn(262, 2, 8, generator=rng).bfloat16() for _ in range(2))
+        keys = k.new_full((272, 2, 8), torch.nan)
+        pages = CPUPageView(keys, torch.full_like(keys, torch.nan), ((269, 3),), ((0, 259),))
+        pages.keys[-3:] = k[:3]
+        pages.values[-3:] = v[:3]
+        pages.store(k[3:], v[3:])
+        scores = (q.transpose(0, 1) @ k.repeat_interleave(2, 1).permute(1, 2, 0)) * (8 ** -.5)
+        scores.masked_fill_(torch.arange(262) > torch.arange(3, 262)[:, None], -torch.inf)
+        weights = scores.float().softmax(-1).bfloat16()
+        expected = weights @ v.repeat_interleave(2, 1).transpose(0, 1)
+        with patch("myvllm.models.qwen4_qsa._MAX_SCORE_ELEMENTS", 256 * 4 * len(k)):
+            torch.testing.assert_close(_attend_dense(q, pages), expected.transpose(0, 1), atol=0, rtol=0)
+
+    def test_sparse_rows_in_logical_order_cross_score_tile(self):
+        import torch
+        from myvllm.cache.paged_kv import CPUPageView
+        from myvllm.models.qwen4_qsa import _attend_dense
+
+        # Prefix slots 8,9 precede five new rows. Row 2 drops the first group.
+        keys = torch.zeros(10, 1, 2)
+        values = torch.full_like(keys, torch.nan)
+        pages = CPUPageView(keys, values, ((8, 2),), ((0, 5),))
+        values[[8, 9, 0, 1, 2, 3, 4]] = torch.arange(7.)[:, None, None]
+        query = torch.zeros(5, 2, 2)
+        ids = torch.tensor([[2, 3, 4, -1, -1], [4, 5, 0, 1, -1], [2, 3, 4, 5, 6]], dtype=torch.int32)
+        expected = torch.tensor([1., 1.5, 3., 2.5, 4.])[:, None, None].expand_as(query)
+        with patch("myvllm.models.qwen4_qsa._MAX_SCORE_ELEMENTS", 3 * 2 * 7):
+            torch.testing.assert_close(_attend_dense(query, pages, ids), expected)
+        torch.testing.assert_close(_attend_dense(query, pages, ids), expected)
+
+    def test_cached_bf16_decode_matches_eager_head_layout(self):
+        import torch
+        from myvllm.cache.paged_kv import CPUPageView
+        from myvllm.models.qwen4_qsa import _attend_dense
+
+        rng = torch.Generator().manual_seed(37)
+        query = torch.randn(1, 16, 256, generator=rng).bfloat16()
+        keys, values = (torch.randn(2053, 2, 256, generator=rng).bfloat16() for _ in range(2))
+        pages = CPUPageView(keys, values, ((0, 2052),), ((2052, 1),))
+        # Omit one complete group, include the new tail, and keep padding masked.
+        ids = torch.cat((torch.arange(8, 2053), torch.arange(4), torch.tensor([-1, -1])))[None].int()
+        k, v = (buffer.transpose(0, 1).repeat_interleave(8, dim=0) for buffer in (keys, values))
+        scores = (query.transpose(0, 1) @ k.mT) / 16
+        scores[..., 4:8] = -torch.inf
+        expected = scores.float().softmax(-1).bfloat16() @ v
+        torch.testing.assert_close(_attend_dense(query, pages, ids), expected.transpose(0, 1), rtol=0, atol=0)

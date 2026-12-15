@@ -47,6 +47,7 @@ class QSAIndexer(nn.Module):
             raise ValueError("expected one indexer KV head and a budget of whole groups")
         self.index_qk_proj = nn.Linear(cfg.hidden_size, (self.heads + 1) * self.dim, bias=False)
         self.q_layernorm = RMSNorm(self.dim, cfg.rms_norm_eps)
+        self.stable = False
         self.k_layernorm = RMSNorm(self.dim, cfg.rms_norm_eps)
 
     def new_state(self, max_tokens: int) -> QSAIndexState:
@@ -55,6 +56,23 @@ class QSAIndexer(nn.Module):
         weight = self.index_qk_proj.weight
         return QSAIndexState(weight.new_empty(max_tokens // self.group, self.dim, dtype=torch.float32),
                              weight.new_empty(self.group - 1, self.dim), max_tokens)
+
+    def stage(self, previous: QSAIndexState | None, start: int, end: int) -> QSAIndexState:
+        """Share append-only group storage, but isolate mutable tail and length until success."""
+        if previous is None:
+            if start:
+                raise ValueError("missing QSA prefix")
+            return self.new_state(end)
+        if start != previous.length:
+            raise ValueError("QSA prefix length mismatch")
+        if end <= previous.capacity:
+            return QSAIndexState(previous.group_keys, previous.tail.clone(), previous.capacity, start)
+        state = self.new_state(max(end, previous.capacity * 2))
+        groups, tail = divmod(start, self.group)
+        state.group_keys[:groups].copy_(previous.group_keys[:groups])
+        state.tail[:tail].copy_(previous.tail[:tail])
+        state.length = start
+        return state
 
     @torch.no_grad()
     def forward(self, hidden: Tensor, state: QSAIndexState, cos: Tensor, sin: Tensor) -> Tensor:
@@ -76,7 +94,9 @@ class QSAIndexer(nn.Module):
         complete = end // self.group
         # The first query that can drop a group has seen budget + group tokens.
         dense_rows = min(len(hidden), max(0, self.budget + self.group - 1 - start))
-        if dense_rows == len(hidden):
+        # Keep the output width identical on both sides of the first sparse
+        # query. A narrower BF16 projection may round the keys differently.
+        if not self.stable and dense_rows == len(hidden):
             k = F.linear(hidden, self.index_qk_proj.weight[-self.dim:])
         else:
             q, k = self.index_qk_proj(hidden).split((self.heads * self.dim, self.dim), dim=-1)
@@ -98,11 +118,18 @@ class QSAIndexer(nn.Module):
         if dense_rows < len(hidden):
             query = self.q_layernorm(q[dense_rows:].reshape(-1, self.heads, self.dim))
             query = _rotate(query, cos[start + dense_rows:end, None], sin[start + dense_rows:end, None])
-            scores = (query.float() @ state.group_keys[:complete].T).relu_().sum(dim=1)
-            scores /= math.sqrt(self.dim)
             visible_counts = counts[dense_rows:]
             visible = visible_counts // self.group
-            scores.masked_fill_(torch.arange(complete, device=hidden.device) >= visible, -torch.inf)
+            if self.stable and len(query) > 1:
+                # Future groups cannot participate in the dot products, even
+                # as masked columns that change the matrix kernel's shape.
+                scores = state.group_keys.new_full((len(query), complete), -torch.inf)
+                for i, row in enumerate(query.split(1)):
+                    width_i = (start + dense_rows + i + 1) // self.group
+                    scores[i:i+1, :width_i] = self._scores(row, state.group_keys[:width_i])
+            else:
+                scores = self._scores(query, state.group_keys[:complete])
+                scores.masked_fill_(torch.arange(complete, device=hidden.device) >= visible, -torch.inf)
             # Equal scores keep the earlier logical group, regardless of chunk boundaries.
             groups = scores.argsort(dim=-1, descending=True, stable=True)[:, :self.budget // self.group]
             offsets = torch.arange(self.group, device=hidden.device)
@@ -111,6 +138,10 @@ class QSAIndexer(nn.Module):
             tail = visible * self.group + offsets[:-1]
             indices[dense_rows - first:, self.budget:] = tail.masked_fill(tail >= visible_counts, -1)
         return indices, pending[new_rows:]
+
+    def _scores(self, query, keys):
+        scores = (query.float() @ keys.T).relu_().sum(dim=1)
+        return scores.div_(math.sqrt(self.dim))
 
 
 def _load_qsa(directory, layer_index, cls, suffix, device):
@@ -157,16 +188,78 @@ class Qwen4SparseAttention(GatedAttention):
         query = _rotate(self.q_norm(query), *angles)
         key = _rotate(self.k_norm(self.k_proj(hidden).reshape(length, -1, self.head_dim)), *angles)
         value = self.v_proj(hidden).reshape_as(key)
-        dense = length - len(indices)
-        if dense:
-            dense_pages = pages if dense == length else pages.span(0, dense)
-            context = dense_pages.attend(query[:dense], key[:dense], value[:dense])
-        if len(indices):
-            new_pages = pages if dense == 0 else pages.span(dense, len(indices))
-            new_pages.store(key[dense:], value[dense:])
-            sparse = _attend_selected(query[dense:], indices, pages)
-            context = torch.cat((context, sparse)) if dense else sparse
+        pages.store(key, value)
+        if self.indexer.stable and length > 1:
+            dense = length - len(indices)
+            rows = []
+            for i, row in enumerate(query.split(1)):
+                view = pages.span(i, 1)
+                selected = None if i < dense else indices[i-dense:i-dense+1]
+                if start + i + 1 <= 2 * self.indexer.budget:
+                    rows.append(_attend_dense(row, view, selected))
+                else:
+                    rows.append(_attend_selected(row, selected, view))
+            context = torch.cat(rows)
+        elif start + length <= 2 * self.indexer.budget:
+            # While at least half the history can be selected, keep logical column
+            # order for BF16 reductions and mask out the excluded groups.
+            context = _attend_dense(query, pages, indices)
+        else:
+            dense = length - len(indices)
+            context = _attend_selected(query[dense:], indices, pages)
+            if dense:
+                prefix = _attend_dense(query[:dense], pages.span(0, dense))
+                context = torch.cat((prefix, context))
         return self.o_proj((context * gate.sigmoid()).flatten(1)), tail
+
+
+# Limit a single FP32 softmax result to 320 MiB on the CPU reference path.
+_MAX_SCORE_ELEMENTS = 80 * 1024**2
+
+
+def _attend_dense(query, pages, indices=None):
+    """Round scores and probabilities separately, as in eager BF16 attention."""
+    runs = pages.prefix + pages.writes
+    if len(runs) == 2 and runs[0][0] + runs[0][1] == runs[1][0]:
+        # The usual decode extends the same physical run. Read it as a view.
+        runs = ((runs[0][0], runs[0][1] + runs[1][1]),)
+
+    def logical(buffer):
+        parts = [buffer.narrow(0, slot, count) for slot, count in runs]
+        return (parts[0] if len(parts) == 1 else torch.cat(parts)).to(query.dtype).transpose(0, 1)
+
+    keys, values = logical(pages.keys), logical(pages.values)
+    length, heads, dim = query.shape
+    kv_heads, total, _ = keys.shape
+    # Keep eager's per-head matrix dimensions through cached decode.
+    if heads != kv_heads:
+        keys = keys.repeat_interleave(heads // kv_heads, dim=0)
+        values = values.repeat_interleave(heads // kv_heads, dim=0)
+    positions = torch.arange(total, device=query.device)
+    query_positions = positions[-length:]
+    dense = length if indices is None else length - len(indices)
+    result = torch.empty_like(query)
+    # Preserve the full query dimension near the selection boundary. Tiling
+    # it can change BF16 matmul rounding and consequently later MoE routes.
+    tile = max(1, _MAX_SCORE_ELEMENTS // (heads * total))
+    for begin in range(0, length, tile):
+        rows = slice(begin, begin + tile)
+        chunk = query[rows]
+        q = chunk.transpose(0, 1)
+        scores = (q @ keys.mT) * (dim ** -0.5)
+        future = positions > query_positions[rows, None]
+        end = begin + len(chunk)
+        if end > dense:
+            first = max(begin, dense)
+            selected = indices[first - dense:end - dense]
+            excluded = future[first - begin:]
+            excluded.fill_(True)
+            row, col = (selected >= 0).nonzero(as_tuple=True)
+            excluded[row, selected[row, col].long()] = False
+        scores.masked_fill_(future, -torch.inf)
+        weights = scores.softmax(-1, dtype=torch.float32).to(q.dtype)
+        result[rows] = (weights @ values).transpose(0, 1)
+    return result
 
 
 def _attend_selected(query, indices, pages):

@@ -11,6 +11,7 @@ from torch.nn import functional as F
 from myvllm.cache.gdn_pool import DeltaState
 from myvllm.cache.paged_kv import CPUPageView
 
+from .qwen4_gdn import Qwen4DeltaRule
 from .qwen4_moe import load_qwen4_moe
 from .qwen4_ple import PLEState, load_qwen4_ple
 from .qwen4_qsa import QSAIndexState, load_qwen4_attention
@@ -44,6 +45,7 @@ class Qwen4GDNDecoderLayer(_Qwen4DecoderLayer):
     def __init__(self, linear_attn, attn_residual, mlp, mlp_residual, ple=None):
         super().__init__(attn_residual, mlp, mlp_residual)
         self.linear_attn = linear_attn
+        self.stable = False
         self.ple = ple
 
     @torch.inference_mode()
@@ -58,7 +60,17 @@ class Qwen4GDNDecoderLayer(_Qwen4DecoderLayer):
         if self.ple is not None:
             residual, ple_state = self.ple(residual, token_ids, state.ple if state else None)
         x, gates = self.attn_hyper_connection(residual)
-        update, gdn = self.linear_attn(x, positions=None, state=state.gdn if state else None)
+        gdn = state.gdn if state else None
+        if self.stable and len(x) > 1:
+            # Fix the shape through the entire delta step, including activation
+            # and normalization. Recurrence alone still drifts on long spans.
+            rows = []
+            for row in x.split(1):
+                update, gdn = self.linear_attn(row, positions=None, state=gdn)
+                rows.append(update)
+            update = torch.cat(rows)
+        else:
+            update, gdn = self.linear_attn(x, positions=None, state=gdn)
         return self.finish(residual, update, gates), Qwen4GDNState(gdn, ple_state)
 
 
@@ -77,6 +89,7 @@ def load_qwen4_gdn_layer(directory: Path, layer_index: int) -> Qwen4GDNDecoderLa
         gdn = GatedDeltaNet(cfg, gate_activation=torch.sigmoid if gate == "sigmoid" else F.silu)
     prefix = f"model.language_model.layers.{layer_index}.linear_attn."
     load_layer_weights(gdn, directory, prefix, {}, 0, 1, "cpu")
+    gdn.kernels = Qwen4DeltaRule()
     ple_layers = getattr(cfg, "ple_layer_ids", None) or []
     return Qwen4GDNDecoderLayer(
         linear_attn=gdn,

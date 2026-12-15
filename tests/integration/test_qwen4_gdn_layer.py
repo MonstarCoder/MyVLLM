@@ -102,3 +102,24 @@ class Qwen4GDNLayerTest(unittest.TestCase):
         gate = torch.zeros_like(x)
         torch.testing.assert_close(norm(x, gate), (norm.weight * .5).unsqueeze(0))
         torch.testing.assert_close(DeltaNorm(3, 1e-6)(x, gate), gate)
+
+    def test_block_solve_matches_recurrence_across_internal_boundaries(self):
+        import torch
+        from myvllm.models.qwen4_decoder import load_qwen4_gdn_layer
+
+        gdn = load_qwen4_gdn_layer(self.path, 0).linear_attn.float()
+        rule = gdn.kernels
+        x = torch.randn(197, 8, generator=torch.Generator().manual_seed(14))
+        with torch.inference_mode():
+            gdn.kernels = None
+            expected, target = gdn(x, None, None)
+            gdn.kernels = rule
+            state, rows, start = None, [], 0
+            # Cold single token, full 64, two blocks plus padding, then cached decode.
+            for size in (1, 64, 131, 1):
+                part, state = gdn(x[start:start + size], None, state)
+                rows.append(part)
+                start += size
+            torch.testing.assert_close(torch.cat(rows), expected, atol=2e-5, rtol=2e-5)
+            torch.testing.assert_close(state.memory, target.memory, atol=2e-5, rtol=2e-5)
+            torch.testing.assert_close(state.history, target.history)

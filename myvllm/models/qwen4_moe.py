@@ -8,6 +8,7 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from .qwen4_fp8 import FP8Expert, load_fp8_layer_weights
+from .qwen4_linear import row_linear
 from .qwen_text import MLP
 from .tp_weights import load_layer_weights
 
@@ -17,6 +18,7 @@ class RoutedExperts(nn.Module):
         super().__init__()
         experts, hidden, width = cfg.num_experts, cfg.hidden_size, cfg.moe_intermediate_size
         self.fp8 = fp8
+        self.stable = False
         if fp8:
             for index in range(experts):
                 self.add_module(str(index), FP8Expert(hidden, width))
@@ -27,14 +29,17 @@ class RoutedExperts(nn.Module):
     def project(self, expert: int, tokens: Tensor) -> Tensor:
         if self.fp8:
             return self.get_submodule(str(expert))(tokens)
-        gate, up = F.linear(tokens, self.gate_up_proj[expert]).chunk(2, dim=-1)
-        return F.linear(F.silu(gate) * up, self.down_proj[expert])
+        project = row_linear if self.stable else F.linear
+        gate, up = project(tokens, self.gate_up_proj[expert]).chunk(2, dim=-1)
+        return project(F.silu(gate) * up, self.down_proj[expert])
 
     def forward(self, tokens: Tensor, indices: Tensor, weights: Tensor) -> Tensor:
-        expert_ids, order = indices.flatten().sort()
+        # Transformers groups by expert, then top-k slot, then token. Keep that
+        # row order even when a BF16 matmul uses a different kernel for its tail.
+        expert_ids, order = indices.T.flatten().sort(stable=True)
         active, counts = torch.unique_consecutive(expert_ids, return_counts=True)
-        rows = order // indices.size(-1)
-        scores = weights.flatten()[order]
+        rows = order % len(tokens)
+        scores = weights[rows, order // len(tokens)]
         result = torch.zeros_like(tokens)
         offset = 0
         for expert, count in zip(active.tolist(), counts.tolist()):

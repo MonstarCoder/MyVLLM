@@ -168,7 +168,7 @@ class DeltaNorm(nn.Module):
 class GatedDeltaNet(nn.Module):
     def __init__(self, cfg, *, head_partitions=1, gate_activation=F.silu):
         super().__init__()
-        self.fla = None
+        self.kernels = None
         self.key_dim = cfg.linear_key_head_dim
         self.value_dim = cfg.linear_value_head_dim
         self.key_heads = cfg.linear_num_key_heads // head_partitions
@@ -201,18 +201,18 @@ class GatedDeltaNet(nn.Module):
         key_size = self.key_heads * self.key_dim
         q, k, v = mixed.split((key_size, key_size, self.value_heads * self.value_dim), dim=-1)
         tail = window[:, length:]
-        if self.fla is not None:
+        if self.kernels is not None:
             q = q.reshape(length, self.key_heads, self.key_dim)
             k = k.reshape_as(q)
             v = v.reshape(length, self.value_heads, self.value_dim)
-            rows, memory = self.fla.run(q, k, v, gate, beta, state)
+            rows, memory = self.kernels.run(q, k, v, gate, beta, state)
             if output is not None and output.history.dtype == tail.dtype:
                 history = output.history.copy_(tail)
             else:
                 history = tail.contiguous()
             next_state = DeltaState(history, memory)
             if replay is not None:
-                replay.append(FLAReplay(self.fla, state, next_state, window, q, k, v, gate, beta))
+                replay.append(FLAReplay(self.kernels, state, next_state, window, q, k, v, gate, beta))
             return rows, next_state
 
         decay = gate
@@ -245,25 +245,25 @@ class GatedDeltaNet(nn.Module):
     def forward(self, x, positions, state, output=None, *, spans=None, replays=None):
         raw = self.in_proj_qkv(x).T
         gate = -self.A_log.float().exp() * F.softplus(self.in_proj_a(x).float() + self.dt_bias.float())
-        if self.fla is None:
+        if self.kernels is None:
             gate = gate.exp()
         beta = self.in_proj_b(x).sigmoid().float()
         if spans is None:
             mixed, next_state = self._recur(raw, gate, beta, state, output,
                                             replays[0] if replays is not None else None)
-            if self.fla is None:
+            if self.kernels is None:
                 mixed = torch.stack(mixed)
         else:
             mixed, next_state = [], []
             for row, (span, source, dest) in enumerate(zip(spans, state, output)):
                 part, saved = self._recur(raw[:, span], gate[span], beta[span], source, dest,
                                           replays[row] if replays is not None else None)
-                if self.fla is None:
+                if self.kernels is None:
                     mixed.extend(part)
                 else:
                     mixed.append(part)
                 next_state.append(saved)
-            mixed = torch.stack(mixed) if self.fla is None else torch.cat(mixed)
+            mixed = torch.stack(mixed) if self.kernels is None else torch.cat(mixed)
         gate = self.in_proj_z(x).reshape(len(x), self.value_heads, self.value_dim)
         out = self.norm(mixed.to(x.dtype), gate)
         return self.out_proj(out.flatten(1)), next_state

@@ -5,8 +5,8 @@ Qwen4-35B-A3B 每层有 256 个 routed experts 和一个 shared expert。对每�
 ## 一次 forward 怎样执行
 
 1. **路由。** 把本轮 token 排成 `[T, 2048]`，与 router 权重相乘得到 `[T, 256]`。每一行单独做 FP32 softmax，取最大的 8 项。官方配置沿用 `norm_topk_prob=True`，选中的概率再除以它们的和，最后转回 logits 的精度。生成 sampler 的 top-k 选择词表候选；这里选的是参与本层运算的专家。
-2. **按 expert 收集输入。** 假设缩小模型的 top-2 路由是 `A → [0, 1]`、`B → [2, 1]`。展开后是四个分配项。按专家编号排序，专家 1 可以一次处理 A 和 B；专家 0 和 2 各处理一行。保存每项所属的 token 行号和权重，便于把结果送回原行。
-3. **执行专家 MLP。** 每个命中的专家用一次投影同时得到 gate 和 up，分别有 512 维。计算 `SiLU(gate) × up`，再投影回 2048 维。将结果乘以该 token 对该专家的路由权重，用 `index_add_` 累加到原 token 行。A 与 B 即使使用了同一专家，也各自保留自己的输入、权重和输出。
+2. **按 expert 收集输入。** 假设缩小模型的 top-2 路由是 `A → [0, 1]`、`B → [2, 1]`。展开后是四个分配项。先按 top-k 槽位、再按 token 行展开，最后按专家编号稳定排序。这样同一专家内的行顺序与 Transformers eager 一致，可避免 BF16 矩阵乘法的尾行落到不同 token。专家 1 可以一次处理 A 和 B；专家 0 和 2 各处理一行。保存每项所属的 token 行号和权重，便于把结果送回原行。
+3. **执行专家 MLP。** BF16 checkpoint 把 gate 和 up 合成一次投影，再拆成两个 512 维向量。FP8 checkpoint 分别反量化 gate 和 up，各做一次投影。计算 `SiLU(gate) × up`，再投影回 2048 维。将结果乘以该 token 对该专家的路由权重，用 `index_add_` 累加到原 token 行。A 与 B 即使使用了同一专家，也各自保留自己的输入、权重和输出。
 4. **加入 shared expert。** 它用独立的 MLP 处理每一行。将输出乘以 `sigmoid(shared_expert_gate(x))`，再加到该行已经合并的 routed 输出上。shared expert 的门标量独立于上一步的 8 个路由权重。
 
 当前单进程参考路径只执行命中的专家，代价是排序分配项并逐组调用 PyTorch。它提供核对 FP8 kernel 和 EP 分发所需的逐层参照。正式 GPU 路径还需避免 Python 遍历及把活跃专家列表搬回主机。[路由与执行实现](../../myvllm/models/qwen4_moe.py)
@@ -37,4 +37,4 @@ OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 python -m scripts.compare_qwen4_moe "$MODEL_
 
 加载器通过完整参数名配对权重与 scale，并核对形状和 dtype。router 和 shared expert 保留 BF16。参考 forward 只为命中专家当前执行的投影临时还原 BF16 权重，常驻张量仍使用 checkpoint 精度。每次调用都会付出反量化和临时分配的代价，适合检查数值。GPU 原生 FP8 路径还需要在乘法前按输入动态量化 activation，再用对应的 scale 完成累加。[权重加载与计算](../../myvllm/models/qwen4_fp8.py)
 
-用相同命令指向 FP8 revision `96ea0a85`，对照脚本独立读取第 0 层全部 256 个专家，调用 Transformers 5.27.0 的权重反量化实现，拼回 eager MoE 的 BF16 矩阵。单 token 命中 8 个专家，8 个 token 命中 57 个专家。两组的路由 ID 和权重都一致，routed 和最终输出的最大绝对误差均为 0。单元测试另外使用跨越 128 行与列的非整块矩阵，检查尾块、跨分片 scale、错误 dtype 和缺失 scale。GPU kernel、整模 logits 和 EP 仍待验收。
+用相同命令指向 FP8 revision `96ea0a85`，对照脚本独立读取第 0 层全部 256 个专家，调用 Transformers 5.27.0 的权重反量化实现，拼回 eager MoE 的 BF16 矩阵。单 token 命中 8 个专家，8 个 token 命中 57 个专家。两组的路由 ID 和权重都一致，routed 和最终输出的最大绝对误差均为 0。单元测试另外使用跨越 128 行与列的非整块矩阵，检查尾块、跨分片 scale、错误 dtype 和缺失 scale。[默认 CPU 整模](qwen4-text.md#默认批量模式)在同一块内复用反量化矩阵，按行计算投影。[整模 logits 实测](qwen4-text.md#实测记录)另行记录。GPU kernel 和 EP 仍待验收。

@@ -2,7 +2,7 @@
 
 MyVLLM 是面向 **Qwen3.8-27B 纯文本生成**的推理引擎，以 GPU 为主要推理与性能优化目标。当前可运行的 CPU 参考实现用于验证模型和生成结果。Qwen3.8-27B 权重使用 BF16，Gated DeltaNet（GDN）的 recurrent state 按模型配置使用 FP32。[模型配置](https://huggingface.co/Qwen/Qwen3.8-27B/blob/main/config.json)
 
-计划接入 **Qwen4-35B-A3B** 作为第二个纯文本推理模型，用它验证 Mixture of Experts（MoE）和 Expert Parallelism（EP）。[两种模型的 forward 差异](docs/models/model-forward.md#qwen4-35b-a3b-接入计划)
+**Qwen4-35B-A3B** 已接入单进程 CPU 文本推理，支持官方 FP8 权重、离线生成、终端对话和 HTTP 服务。CPU 默认模式已通过短序列及 2053 行跨切块对照。GPU 验收与 Expert Parallelism（EP）单独跟踪。[加载、运行与限制](docs/models/qwen4-text.md) · [两种模型的 forward 差异](docs/models/model-forward.md#qwen4-35b-a3b-接入计划)
 
 ## 开发入口
 
@@ -32,7 +32,11 @@ MyVLLM 是面向 **Qwen3.8-27B 纯文本生成**的推理引擎，以 GPU 为主
   - [x] **PLE 单层对照** — 按 bigram 和 trigram 查分片 embedding，验证跨 chunk 的哈希、短卷积状态与四路 residual 输出。[原理与实测](docs/models/qwen4-ple.md)
   - [x] **GDN decoder 整层对照** — 串联可选 PLE、GDN、两次 Gated Residual 读写和 MoE。用第 2 层真实权重验证整段、分块输出与续算状态。[调用链与实测](docs/models/qwen4-gdn-decoder.md)
   - [x] **QSA decoder 稀疏边界对照** — 用第 4 层真实权重、2053 行固定随机 residual 跨过 513 个完整组的筛选边界，验证分页 K/V、整层输出和单 token decode。[调用链与实测](docs/models/qwen4-qsa-decoder.md)
-  - [ ] **首组四层数值对照** — 从真实 token embedding 串联三层 GDN 和一层 QSA，跟踪逐层 residual 与 top-8 专家。当前组末误差超过实验阈值。[分层实测](docs/models/qwen4-qsa-decoder.md#四层串联的实测差异)
+  - [x] **CPU 文本生成入口** — 用小型 FP8 checkpoint 验证分块、单 token decode、批次失败重试、取消回收、终端对话及 HTTP 请求。[测试](tests/integration/test_qwen4_text.py) · [调用与复现](docs/models/qwen4-text.md)
+  - [x] **CPU 原生算子同切法对照** — 官方 FP8 权重下，15 行短输入及 2052 行预填加单步解码的 logits 与同切法 Transformers 一致，覆盖 n-gram 跨块和 QSA 首次筛选。[原生对照](docs/models/qwen4-text.md#原生批量算子对照)
+  - [x] **CPU 可选逐行模式** — `--qwen4-tokenwise` 保留按块调度和整批回滚。15 个真实输入 token 下，首组四层跨切块 residual 和专家 ID 一致，40 层 logits 在三种切法下均与 Transformers 逐 token 参考一致。[用法与实测](docs/models/qwen4-text.md#逐行模式)
+  - [x] **CPU 默认模式整模跨切块对照** — 40 层官方 FP8 权重，15 行三种切法和 2053 行两种切法均与 Transformers 逐 token 参考完全一致。每种长序列切法的 20 组 QSA 位置集合全部匹配。[实测与复现](docs/models/qwen4-text.md#实测记录)
+  - [x] **默认模式首组四层数值对照** — 固定 BF16 投影和 GDN 递推顺序，保留块内专家分组。15 个 token 的整段和分块结果逐元素一致，四层 top-8 专家 ID 不变。原生算子的跨切块误差仍为 10.477%。[分层实测](docs/models/qwen4-qsa-decoder.md#四层串联的实测差异) · [批量计算](docs/models/qwen4-text.md#默认批量模式)
 - [x] **离线生成与采样** — 支持文本和 token ID 输入；验证 greedy、temperature、top-k、top-p，以及 EOS 和最大输出长度。[Sampler 原理与复现](docs/engine/sampling.md)
 
 ### 缓存

@@ -164,7 +164,7 @@ with torch.inference_mode():
 
 ## Qwen4-35B-A3B 接入计划
 
-上面的 forward 描述当前 Qwen3.8-27B 路径。计划接入的 Qwen4-35B-A3B 文本主干有 40 层，每组依次执行 3 层 GDN 和 1 层 QSA。每层都用 MoE 处理 Attention 或 GDN 的输出。两种模型在以下位置需要不同的计算或状态。[Qwen3.8 配置](https://huggingface.co/Qwen/Qwen3.8-27B/blob/main/config.json) · [Qwen4 模型卡](https://huggingface.co/Qwen/Qwen4-35B-A3B#model-overview) · [Qwen4 配置](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/config.json)
+上面的 forward 描述当前 Qwen3.8-27B 路径。[已接入 CPU 参考实现](qwen4-text.md)的 Qwen4-35B-A3B 文本主干有 40 层，每组依次执行 3 层 GDN 和 1 层 QSA。每层都用 MoE 处理 Attention 或 GDN 的输出。两种模型在以下位置需要不同的计算或状态。[Qwen3.8 配置](https://huggingface.co/Qwen/Qwen3.8-27B/blob/main/config.json) · [Qwen4 模型卡](https://huggingface.co/Qwen/Qwen4-35B-A3B#model-overview) · [Qwen4 配置](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/config.json)
 
 | 位置 | Qwen3.8-27B | Qwen4-35B-A3B |
 |---|---|---|
@@ -175,7 +175,7 @@ with torch.inference_mode():
 
 **精度与显存。** Qwen4 计划用官方 FP8 checkpoint 在 96 GB 单卡上做整模验收。完整 checkpoint 的张量约占 56.0 GiB，运行时还要为 KV cache、GDN 状态和临时张量预留显存。加载时按 checkpoint 配置读取量化权重和对应的 scale，保留模型指定的高精度层。若加载时将全部权重展开为 BF16，就会失去 FP8 的显存优势。[FP8 配置](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/blob/main/config.json) · [权重索引](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/blob/main/model.safetensors.index.json)
 
-**数值验收。** 单模块保留 BF16 权重对照，用相同输入检查中间结果。整模固定同一份 FP8 checkpoint、BF16 KV cache 和输入 token，对照 Transformers 的整段 prefill 与逐 token decode logits。另将同一 prompt 拆成多个 chunk，分别覆盖两处容易被短输入掩盖的边界。
+**数值验收。** [默认 CPU 整模](qwen4-text.md#默认批量模式)固定每行投影和递推顺序，以 Transformers 逐 token 结果为基准。实验脚本另用 `--native` 保留双方采用相同批量形状时的对照。单模块保留 BF16 权重对照，用相同输入检查中间结果。整模固定同一份 FP8 checkpoint、BF16 KV cache 和输入 token，对照 Transformers 的整段 prefill 与逐 token decode logits。另将同一 prompt 拆成多个 chunk，分别覆盖两处容易被短输入掩盖的边界。
 
 - 在 `[A, B]` 和 `[C, D]` 之间切块。处理 `C` 时仍须构造 `[B, C]` 和 `[A, B, C]`，并延续短卷积状态。比较切块与整段计算在 `C` 位置的 logits。
 - 输入 2052 个 token，再追加一个 decode token。前 2052 个位置构成 513 个完整组，超过 indexer 的 512 组预算。对照参考实现检查所选逻辑位置、尾组可见性和 logits。Paged KV Cache 的物理页大小独立于 QSA 的四 token 分组。[QSA 与 n-gram embedding 原理](https://huggingface.co/blog/qwen4#what-is-new-with-qwen4)

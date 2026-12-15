@@ -2,6 +2,8 @@
 
 `python -m myvllm.chat "$MODEL_DIR"` 加载一次文本模型。输入一行文字开始一轮，`/reset` 清空对话，`/exit` 或 EOF 退出。默认用 greedy 采样，每轮最多生成 128 个 token。终端在本轮完成后打印回答。[终端入口](../../myvllm/chat.py)
 
+[Qwen4 CPU 路径](../models/qwen4-text.md)使用 checkpoint 的兼容 tokenizer 和对话模板。每轮重新计算历史消息，不跨轮复用 PLE、GDN 或 QSA 状态。排查切块造成的数值差异时，可加 [`--qwen4-tokenwise`](../models/qwen4-text.md#逐行模式) 逐行计算。
+
 ## 第二轮的输入从哪里来
 
 假设用户先问「法国的首都是哪里？」，模型答「巴黎」，接着用户问「这座城市在哪个国家？」。第二条问题本身没有城市名。会话在内存中按顺序保存已完成轮次的 user 和 assistant 消息。第二次调用把前三条消息一起交给 checkpoint 自带的 chat template，由模板编码角色、消息边界和待生成回答的开头。直接拼接显示文本会丢失这些边界，模型看到的 token 序列也会改变。
@@ -10,7 +12,7 @@
 
 ## 历史与缓存分别保存什么
 
-每轮作为新的 Engine 请求执行。会话历史决定本轮的输入，Paged KV 和 GDN 快照决定可以略过多少重复计算。CLI 保留一个 Prefix Cache 检查点，边界为 256 个 token。只有本轮 token 前缀、KV 页和 GDN 状态都匹配，才能从该位置继续。每轮仍需渲染并编码消息。短对话可能达不到第一个边界，长对话也可能因模板重新编码或条目淘汰而少命中。缓存命中的价值是省去对应前缀的模型 forward。[前缀匹配与恢复](../cache/prefix-caching.md)
+每轮作为新的 Engine 请求执行。会话历史决定本轮的输入，Paged KV 和 GDN 快照决定可以略过多少重复计算。Qwen3.8 CLI 保留一个 Prefix Cache 检查点，边界为 256 个 token。只有本轮 token 前缀、KV 页和 GDN 状态都匹配，才能从该位置继续。每轮仍需渲染并编码消息。短对话可能达不到第一个边界，长对话也可能因模板重新编码或条目淘汰而少命中。缓存命中的价值是省去对应前缀的模型 forward。[前缀匹配与恢复](../cache/prefix-caching.md)
 
 ```mermaid
 sequenceDiagram

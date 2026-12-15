@@ -70,5 +70,5 @@ def load_text_model(directory: Path, *, device: str | torch.device = "cpu", load
             if layer.layer_type == "linear_attention":
                 if layer.linear_attn.in_proj_qkv.weight.dtype not in (torch.float16, torch.bfloat16):
                     raise ValueError("FLA GDN requires FP16 or BF16 weights")
-                layer.linear_attn.fla = kernels
+                layer.linear_attn.kernels = kernels
     return model.eval().requires_grad_(False)

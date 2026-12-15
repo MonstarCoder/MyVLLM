@@ -9,6 +9,8 @@ python -m pip install -e '.[serve]'
 python -m myvllm.serve "$MODEL_DIR" --model-name Qwen3.8-27B --context-limit 4096
 ```
 
+省略 `--model-name` 时，[Qwen4 文本主干](../models/qwen4-text.md)使用 `Qwen4-35B-A3B`，Qwen3.8 使用 `Qwen3.8-27B`。Qwen4 仅支持 CPU，按请求分别执行同一调度批次。排查切块造成的数值差异时，可加 [`--qwen4-tokenwise`](../models/qwen4-text.md#逐行模式) 逐行计算。
+
 默认监听 `127.0.0.1:8000`，一个服务进程使用一个模型设备。请求的输入 token 数 P 和输出上限 N 必须满足 `P + N - 1 <= 有效位置上限`。上限同时受模型配置、CLI 参数及 Paged KV 实际容量约束。Engine 按其块预算接纳并发请求，默认每步总 token 预算为 256。
 
 ```bash

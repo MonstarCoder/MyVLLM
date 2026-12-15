@@ -22,6 +22,28 @@ class FixtureTokenizer:
 
 
 class ChatTest(TinyModelTestCase):
+    def test_qwen3_session_preserves_prefix_policy(self):
+        from pathlib import Path
+        from unittest.mock import MagicMock
+        from myvllm.checkpoint import TextCheckpoint
+
+        path = Path("fixture")
+        tokenizer = MagicMock()
+        tokenizer.__len__.return_value = 96
+        with patch.object(Path, "read_text", return_value='{"model_type":"qwen3_5_text"}'), \
+                patch("myvllm.checkpoint.AutoTokenizer.from_pretrained", return_value=tokenizer) as tokenizers, \
+                patch("myvllm.checkpoint.AutoConfig.from_pretrained") as config, \
+                patch("myvllm.checkpoint.load_text_model", return_value=self.model):
+            config.return_value.get_text_config.return_value.max_position_embeddings = 512
+            checkpoint = TextCheckpoint(path)
+            self.assertEqual(checkpoint.name, "Qwen3.8-27B")
+            for cached in (True, False):
+                runner, actual, limit = checkpoint.chat_runner("cpu", 1024, cache_prefix=cached)
+                tokenizers.assert_called_with(path, local_files_only=True)
+                self.assertIs(actual, tokenizer)
+                self.assertEqual(limit, 512)
+                self.assertEqual(runner.prefix_interval, 256 if cached else 0)
+
     def session(self, cached):
         from myvllm.chat import ChatSession
         from myvllm.engine import Engine

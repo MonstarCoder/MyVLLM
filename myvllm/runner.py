@@ -207,17 +207,7 @@ class TorchRunner:
         return self.model.lm_head(hidden)
 
     def _sample_row(self, logits, params, rng):
-        # Clone committed RNG state so a failed batch can retry the same draw.
-        if not params.greedy:
-            if rng is None:
-                rng = torch.Generator(device=self.device)
-                if params.seed is None:
-                    rng.seed()
-                else:
-                    rng.manual_seed(params.seed)
-            else:
-                rng = rng.clone_state()
-        return Sampler.sample(logits[:self._vocab_size], params, generator=rng), rng
+        return Sampler.sample_with_state(logits[:self._vocab_size], params, rng)
 
     def _tp_sample(self, hidden, rows, batch, rngs):
         """Only the leader projects and samples. Every rank commits the same IDs or error."""

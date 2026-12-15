@@ -31,7 +31,7 @@ class GDNKernelTest(TinyModelTestCase):
         with torch.inference_mode():
             eager = model.layers[0].linear_attn
             fast = deepcopy(eager)
-            fast.fla = kernels
+            fast.kernels = kernels
             tokens = torch.arange(70, device=model.embed_tokens.weight.device)
             rows = model.embed_tokens(tokens)
             source = expected = None
@@ -76,7 +76,7 @@ class GDNKernelTest(TinyModelTestCase):
 
         fast = deepcopy(self.model)
         kernel = Mock(side_effect=self.reference_op)
-        fast.layers[0].linear_attn.fla = FLAKernels(kernel, kernel)
+        fast.layers[0].linear_attn.kernels = FLAKernels(kernel, kernel)
         runners = [TorchRunner(model, kv_cache="contiguous") for model in (self.model, fast)]
         a = BatchItem(0, Phase.PREFILL, 0, (7, 9, 11), True)
         b = BatchItem(1, Phase.PREFILL, 0, (4, 6), True)

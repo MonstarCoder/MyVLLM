@@ -6,6 +6,20 @@ from myvllm.sampling.params import SamplingParams
 
 class Sampler:
     @staticmethod
+    def sample_with_state(logits, params, rng):
+        # Clone committed RNG state so a failed batch can retry the same draw.
+        if not params.greedy:
+            if rng is None:
+                rng = torch.Generator(device=logits.device)
+                if params.seed is None:
+                    rng.seed()
+                else:
+                    rng.manual_seed(params.seed)
+            else:
+                rng = rng.clone_state()
+        return Sampler.sample(logits, params, generator=rng), rng
+
+    @staticmethod
     def sample(logits: torch.Tensor, params: SamplingParams, *,
                generator: torch.Generator | None = None) -> int:
         """Return a token ID. The caller owns the RNG stream for this request."""

@@ -120,3 +120,24 @@ class Qwen4MoETest(unittest.TestCase):
             (path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": mapping}))
             with self.assertRaisesRegex(ValueError, "weight index missing"):
                 load_qwen4_moe(path, 0)
+
+    def test_expert_rows_follow_slot_then_token_order(self):
+        import torch
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from myvllm.models.qwen4_moe import RoutedExperts
+
+        experts = RoutedExperts(SimpleNamespace(num_experts=3, hidden_size=1, moe_intermediate_size=2))
+        x = torch.tensor([[1.], [2.], [3.], [4.]])
+        ids = torch.tensor([[1, 0], [0, 2], [2, 0], [0, 1]])
+        scores = torch.tensor([[.3, .7], [.4, .6], [.6, .4], [.2, .8]])
+        seen = {}
+
+        def project(expert, tokens):
+            seen[expert] = tokens.flatten().tolist()
+            return tokens * (expert + 1)
+
+        with patch.object(experts, "project", project):
+            actual = experts(x, ids, scores)
+        self.assertEqual(seen[0], [2., 4., 1., 3.])
+        torch.testing.assert_close(actual, x * ((ids + 1) * scores).sum(-1, keepdim=True))

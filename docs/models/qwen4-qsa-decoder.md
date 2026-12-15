@@ -34,8 +34,8 @@ sequenceDiagram
 
 | 执行方式 | 对照 Transformers 的最大绝对误差 | 对照 Transformers 的最大逐 token 相对 L2 |
 |---|---:|---:|
-| 整段 2053 个 token | 0.09375 | 1.89436% |
-| 分块 3、2045、4、1 个 token | 0.09375 | 1.89694% |
+| 整段 2053 个 token | 0 | 0% |
+| 分块 3、2045、4、1 个 token | 0 | 0% |
 | 最后一次单 token decode | 0 | 0% |
 
 两种切法的整层输出之间，最大逐 token 相对 L2 为 1.64564%。表中误差衡量两条路径经过 Attention 和 MoE 后的最终 residual，不能据此单独确定某个子层的误差来源。
@@ -55,6 +55,29 @@ sequenceDiagram
 
 ### 四层串联的实测差异
 
+用同一 FP8 revision、Transformers 5.27.0 eager 和 4 个 CPU 线程复测。先用 `--native` 复现原生批量算子的行为。整段 `[15]` 和分块 `[1, 1, 3, 1, 2, 6, 1]` 分别与参考实现采用相同切法。两种计划的四个出口相对 L2 都为 0，每层 top-8 专家集合变化数也为 0。相同入口的逐层重算结果一致，无需替换路由。
+
+另一项检查固定实现，改变切块。MyVLLM 与 Transformers 的组末最大逐 token 相对 L2 **各为 10.4774%**。脚本同时给出 `matched_plan_passed=True` 和 `whole_vs_chunks_passed=False`，因第二项超过 2% 而返回非零。该结果只覆盖这组输入。整模对照见[逐 token logits](qwen4-text.md)。
+
+#### 固定每次计算的行数
+
+用上面两种切法，只比较 MyVLLM 各层出口。表中每行取 15 个位置中最大的相对 L2，路由变化数统计 top-8 专家集合不同的位置个数。默认批量模式与 `--tokenwise` 的结果相同。
+
+| 层号从 0 开始 | 原生相对 L2 | 原生路由变化数 | 默认相对 L2 | 默认路由变化数 |
+|---|---:|---:|---:|---:|
+| 0 | 5.7168% | 1 | 0 | 0 |
+| 1 | 5.8590% | 3 | 0 | 0 |
+| 2 | 7.0482% | 3 | 0 | 0 |
+| 3 | 10.4774% | 4 | 0 | 0 |
+
+原生算子改变矩阵行数时，BF16 投影的舍入可能发生变化。诊断时对第 0 层的 `attn_hyper_connection.input_mix_weight_up` 注册 forward hook，按逻辑位置拼接输出后与整段比较，已有 14 个元素不同。再对 `mlp.experts` 注册 forward pre-hook，比较输入的专家 ID 集合，位置 2 首次换了专家。门控分数靠近 top-8 边界时，很小的差异也能改变参与加权的专家。
+
+[首组脚本](../../scripts/compare_qwen4_first_group.py)默认在 MyVLLM 一侧保留块内专家分组，参考侧固定为 Transformers 逐 token 追加。这样每个位置都有唯一的参考值。两种切法都要对照这个参考，每层要求 top-8 集合相同、逐行相对 L2 不超过 2%。两次 MyVLLM 执行之间再逐元素比较每层 residual 和按路由顺序排列的专家 ID，任一不同都报错。实测四层均为 0，两个通过标志均为 True。加 `--tokenwise` 后每个 decoder 也只处理一行，可独立检查专家分组是否改变结果。[默认批量模式与整模实测](qwen4-text.md#默认批量模式)
+
+`--native` 保留原生算子的同切法对照和跨切法 2% 检查，`--trace-router` 在这条路径上另做单层诊断。以下保留早期调整 [GDN 分块求解](qwen4-gdn-decoder.md)、[Attention 舍入](qwen4-qsa.md)和 [MoE 行顺序](qwen4-moe.md)之前的数据。
+
+#### 调整前的四层实验
+
 表中是每个出口的最大逐 token 相对 L2。“相同入口”让 MyVLLM 从 Transformers 的本层输入冷启动，独立重算该层。最后一行统计整段串联时，有多少 token 的 top-8 专家集合不同，忽略集合内的顺序。
 
 | 对照 Transformers | 第 1 层 GDN | 第 2 层 PLE + GDN | 第 3 层 GDN | 第 4 层 QSA |
@@ -70,7 +93,7 @@ top-8 路由有离散的选择边界。哪怕两个分数很接近，第 8 名�
 
 对同一个实现比较整段与分块，最后一层的最大逐 token 相对 L2 在 MyVLLM 是 13.340%，在 Transformers 是 10.477%。因此必须同时记录参考实现自身对切块的敏感度。这组真实 embedding 对照超出了单层实验沿用的 2% 阈值，首组保留为待验收。脚本输出两种切法及路由统计后返回非零。整模 logits 和生成质量仍需单独验证。
 
-### 同一层入口为什么会选到不同的专家
+#### 调整前同一层入口为什么会选到不同的专家
 
 “同一层入口”固定的是 decoder 开始时的四路 residual。router 实际读取的是 Attention 写回后、经过 MLP mixer 的 2048 维 hidden。为了区分两者，在同一条 15-token 整段输入上，分别记录两个实现自然产生的 hidden 和 logits，再交换 hidden 重跑两个 router。对第 2、4 层，无论输入取自哪边，全部 15 行的 logits、专家 ID 和归一化路由权重都逐元素相同。[追踪实现](../../scripts/qwen4_router_trace.py) · [MoE 路由](../../myvllm/models/qwen4_moe.py)
 
@@ -89,10 +112,13 @@ top-8 路由有离散的选择边界。哪怕两个分数很接近，第 8 名�
 
 ## 复现
 
-`MODEL_DIR` 指向含官方配置、权重分片及其索引的 checkpoint。两条真实权重实验均使用 CPU 数值参考路径。第一条测试使用小尺寸 checkpoint，注入 MoE 错误后更换输入重试，并检查相邻请求的输出。
+`MODEL_DIR` 指向含官方配置、权重分片及其索引的 checkpoint。真实权重实验使用 CPU 和 Transformers 5.27.0，参考包路径见[整模环境](qwen4-text.md#数值验收)。第一条测试使用小尺寸 checkpoint，注入 MoE 错误后更换输入重试，并检查相邻请求的输出。
 
 ```bash
 python -m unittest tests.integration.test_qwen4_qsa_layer -v
 OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 python -m scripts.compare_qwen4_qsa_layer "$MODEL_DIR" --layer 3
+OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 python -m scripts.compare_qwen4_first_group "$MODEL_DIR"
+OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 python -m scripts.compare_qwen4_first_group "$MODEL_DIR" --tokenwise
+# 原生算子的跨切块检查预期返回非零
 OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 python -m scripts.compare_qwen4_first_group "$MODEL_DIR" --trace-router
 ```

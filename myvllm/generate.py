@@ -1,14 +1,13 @@
 """Offline text completion with paged KV caching."""
 import argparse
-import json
 import os
 from pathlib import Path
 
 import torch
 import torch.distributed as dist
-from transformers import AutoTokenizer
 
 from myvllm.cache.paged_kv import cuda_paged_kernel
+from .checkpoint import TextCheckpoint, checkpoint_eos_ids
 from .runner import TorchRunner
 from .models.loader import load_text_model
 from myvllm.engine import Engine
@@ -16,16 +15,9 @@ from myvllm.engine.ngram import lookup_bounds
 from myvllm.sampling.params import SamplingParams
 
 
-def checkpoint_eos_ids(directory, tokenizer):
-    config_path = directory / "generation_config.json"
-    settings = json.loads(config_path.read_text()) if config_path.exists() else {}
-    eos = settings.get("eos_token_id", tokenizer.eos_token_id)
-    return [eos] if isinstance(eos, int) else eos or []
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("model", type=Path, help="local Qwen3.8-27B checkpoint directory")
+    parser.add_argument("model", type=Path, help="local Qwen3.8-27B or Qwen4-35B-A3B checkpoint directory")
     parser.add_argument("prompt", help="raw text completion prompt")
     parser.add_argument("--max-new-tokens", type=int, default=2)
     parser.add_argument("--token-budget", type=int, default=64)
@@ -36,7 +28,9 @@ def main():
     parser.add_argument("--prompt-lookup-max", type=int, help="longest token suffix to match (one bound fixes n)")
     parser.add_argument("--prefill-chunk-size", type=int, help="maximum prefill tokens per request per step")
     parser.add_argument("--overlap-scheduling", action="store_true", help="plan the next ordinary CUDA batch during forward")
-    parser.add_argument("--device", choices=("cpu", "cuda"), help="default: CUDA when available, else CPU")
+    parser.add_argument("--qwen4-tokenwise", action="store_true",
+                        help="run Qwen4 CPU one row at a time for chunk consistency checks (slow)")
+    parser.add_argument("--device", choices=("cpu", "cuda"), help="default: CUDA when available for Qwen3.8, else CPU")
     parser.add_argument("--decode-graph-buckets", nargs="+", type=int, default=(), metavar="SIZE",
                         help="enable piecewise CUDA graphs for ordinary decode, e.g. 1 2 4 8")
     parser.add_argument("--tp-size", type=int, default=1, help="number of tensor parallel ranks, launched with torchrun")
@@ -69,11 +63,13 @@ def main():
         parser.error("--kv-blocks and --block-size must be positive")
     if args.kv_cache == "contiguous" and (args.kv_blocks is not None or args.block_size is not None):
         parser.error("--kv-blocks and --block-size require --kv-cache paged")
-    device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
+    checkpoint = TextCheckpoint(args.model, tokenwise=args.qwen4_tokenwise)
+    device = checkpoint.device(args.device, parser)
+    if checkpoint.qwen4 and (args.kv_cache != "paged" or args.tp_size != 1 or args.draft_tokens
+                             or args.decode_graph_buckets or args.overlap_scheduling):
+        parser.error("Qwen4 requires CPU, paged KV and ordinary single-rank generation")
     if args.gdn_backend == "fla" and device != "cuda":
         parser.error("--gdn-backend fla requires CUDA")
-    if device == "cuda" and not torch.cuda.is_available():
-        parser.error("CUDA device unavailable")
     if args.tp_size > 1 and device == "cuda":
         torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
     if device == "cuda" and args.kv_cache == "paged":
@@ -88,32 +84,38 @@ def main():
     except ValueError as exc:
         parser.error(str(exc))
     if args.tp_size == 1:
-        generate(args, device, sampling_params, parser)
+        generate(args, checkpoint, device, sampling_params, parser)
         return
     dist.init_process_group("nccl" if device == "cuda" else "gloo")
     try:
-        generate(args, device, sampling_params, parser, tp_group=dist.group.WORLD)
+        generate(args, checkpoint, device, sampling_params, parser, tp_group=dist.group.WORLD)
     finally:
         dist.destroy_process_group()
 
 
-def generate(args, device, sampling_params, parser, tp_group=None):
-    tokenizer = AutoTokenizer.from_pretrained(args.model, local_files_only=True)
+def generate(args, checkpoint, device, sampling_params, parser, tp_group=None):
+    tokenizer = checkpoint.tokenizer()
     tokens = tokenizer.encode(args.prompt)
     if not tokens:
         parser.error("prompt must encode to at least one token")
     eos_ids = checkpoint_eos_ids(args.model, tokenizer)
     max_positions = len(tokens) + args.max_new_tokens - 1
-    model = load_text_model(args.model, device=device, gdn_backend=args.gdn_backend, tp_group=tp_group,
-                            load_mtp=args.draft_method == "mtp" and args.draft_tokens > 0)
-    drafter = None
-    if args.draft_method == "dflash2" and args.draft_tokens:
-        from .models.dflash2 import load_dflash2
-        drafter = load_dflash2(args.draft_model, model)
-    runner = TorchRunner(model, tokenizer_vocab_size=len(tokenizer), dflash2=drafter,
-                         decode_graph_buckets=tuple(args.decode_graph_buckets),
-                         kv_cache=args.kv_cache, kv_blocks=args.kv_blocks, block_size=args.block_size,
-                         max_cache_tokens=max_positions if args.kv_cache == "paged" else None)
+    if checkpoint.qwen4:
+        if max_positions > checkpoint.config["max_position_embeddings"]:
+            parser.error("prompt and output budget exceed the Qwen4 context limit")
+        runner = checkpoint.qwen4_runner(tokenizer, max_positions, block_size=args.block_size or 16,
+                                         kv_blocks=args.kv_blocks)
+    else:
+        model = load_text_model(args.model, device=device, gdn_backend=args.gdn_backend, tp_group=tp_group,
+                                load_mtp=args.draft_method == "mtp" and args.draft_tokens > 0)
+        drafter = None
+        if args.draft_method == "dflash2" and args.draft_tokens:
+            from .models.dflash2 import load_dflash2
+            drafter = load_dflash2(args.draft_model, model)
+        runner = TorchRunner(model, tokenizer_vocab_size=len(tokenizer), dflash2=drafter,
+                             decode_graph_buckets=tuple(args.decode_graph_buckets),
+                             kv_cache=args.kv_cache, kv_blocks=args.kv_blocks, block_size=args.block_size,
+                             max_cache_tokens=max_positions if args.kv_cache == "paged" else None)
     engine = Engine(runner, token_budget=args.token_budget, eos_ids=eos_ids, overlap_scheduling=args.overlap_scheduling,
                     prefill_chunk_size=args.prefill_chunk_size, draft_tokens=args.draft_tokens, draft_method=args.draft_method,
                     prompt_lookup_min=args.prompt_lookup_min, prompt_lookup_max=args.prompt_lookup_max)

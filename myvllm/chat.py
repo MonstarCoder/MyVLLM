@@ -3,14 +3,10 @@ import argparse
 import signal
 from pathlib import Path
 
-import torch
 from jinja2.exceptions import TemplateError
-from transformers import AutoConfig, AutoTokenizer
 
 from myvllm.engine import Engine
-from myvllm.generate import checkpoint_eos_ids
-from myvllm.models.loader import load_text_model
-from myvllm.runner import TorchRunner
+from myvllm.checkpoint import TextCheckpoint, checkpoint_eos_ids
 
 
 class ChatSession:
@@ -87,24 +83,17 @@ def console(session):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path)
+    parser.add_argument("--qwen4-tokenwise", action="store_true",
+                        help="run Qwen4 CPU one row at a time for chunk consistency checks (slow)")
     parser.add_argument("--device", choices=("cpu", "cuda"))
     parser.add_argument("--max-new-tokens", type=int, default=128)
     parser.add_argument("--context-limit", type=int, default=4096, help="maximum cached positions per turn")
     args = parser.parse_args()
     if not 1 <= args.max_new_tokens <= args.context_limit:
         parser.error("require 1 <= max-new-tokens <= context-limit")
-    device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
-    if device == "cuda" and not torch.cuda.is_available():
-        parser.error("CUDA device unavailable")
-    tokenizer = AutoTokenizer.from_pretrained(args.model, local_files_only=True)
-    tokenizer.get_chat_template()
-    cfg = AutoConfig.from_pretrained(args.model, local_files_only=True).get_text_config()
-    limit = min(args.context_limit, cfg.max_position_embeddings)
-    model = load_text_model(args.model, device=device)
-    runner = TorchRunner(model, tokenizer_vocab_size=len(tokenizer), max_cache_tokens=limit,
-                         prefix_cache_entries=1, prefix_interval=256)
-    capacity = runner.kv_capacity
-    limit = min(limit, capacity.num_blocks * capacity.block_size)
+    checkpoint = TextCheckpoint(args.model, tokenwise=args.qwen4_tokenwise)
+    device = checkpoint.device(args.device, parser)
+    runner, tokenizer, limit = checkpoint.chat_runner(device, args.context_limit, cache_prefix=True)
     if args.max_new_tokens > limit:
         parser.error(f"max-new-tokens exceeds effective context limit {limit}")
     engine = Engine(runner, token_budget=256, eos_ids=checkpoint_eos_ids(args.model, tokenizer))
