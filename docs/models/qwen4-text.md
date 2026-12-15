@@ -1,6 +1,6 @@
 # Qwen4 单进程 CPU 文本推理
 
-给定同一份 FP8 checkpoint 和一串 token ID，怎样让模型按请求续算，检查分块边界对 logits 的影响？这里用 Qwen4-35B-A3B 的 40 层文本主干。视觉编码器和 MTP 不参与计算。当前支持 CPU、Paged KV Cache 和普通采样。CUDA、TP、EP、投机解码和跨请求前缀复用尚未接入这条路径。
+给定同一份 FP8 checkpoint 和一串 token ID，怎样让模型按请求续算，检查分块边界对 logits 的影响？这里用 Qwen4-35B-A3B 的 40 层文本主干。本章验证主干与普通采样。[前缀复用、n-gram 投机解码和可选 MTP](qwen4-drafts.md)另有实测。当前仅支持 CPU 与 Paged KV Cache，未接入视觉编码器、CUDA、TP 和 EP。
 
 ## 本地运行
 

@@ -2,7 +2,7 @@
 
 `python -m myvllm.chat "$MODEL_DIR"` 加载一次文本模型。输入一行文字开始一轮，`/reset` 清空对话，`/exit` 或 EOF 退出。默认用 greedy 采样，每轮最多生成 128 个 token。终端在本轮完成后打印回答。[终端入口](../../myvllm/chat.py)
 
-[Qwen4 CPU 路径](../models/qwen4-text.md)使用 checkpoint 的兼容 tokenizer 和对话模板。每轮重新计算历史消息，不跨轮复用 PLE、GDN 或 QSA 状态。排查切块造成的数值差异时，可加 [`--qwen4-tokenwise`](../models/qwen4-text.md#逐行模式) 逐行计算。
+[Qwen4 CPU 路径](../models/qwen4-text.md)使用 checkpoint 的兼容 tokenizer 和对话模板。每轮重新渲染消息，默认保留一个检查点，间隔 16 个 token。命中时复用 KV、PLE、GDN 和 QSA 状态。可用 `--prefix-cache-entries 0` 关闭，或用 `--draft-method mtp --draft-tokens 3` 开启[原生草稿层](../models/qwen4-drafts.md)。排查切块造成的数值差异时，可加 [`--qwen4-tokenwise`](../models/qwen4-text.md#逐行模式) 逐行计算。
 
 ## 第二轮的输入从哪里来
 

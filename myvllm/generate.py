@@ -65,9 +65,9 @@ def main():
         parser.error("--kv-blocks and --block-size require --kv-cache paged")
     checkpoint = TextCheckpoint(args.model, tokenwise=args.qwen4_tokenwise)
     device = checkpoint.device(args.device, parser)
-    if checkpoint.qwen4 and (args.kv_cache != "paged" or args.tp_size != 1 or args.draft_tokens
+    if checkpoint.qwen4 and (args.kv_cache != "paged" or args.tp_size != 1 or (args.draft_tokens and args.draft_method == "dflash2")
                              or args.decode_graph_buckets or args.overlap_scheduling):
-        parser.error("Qwen4 requires CPU, paged KV and ordinary single-rank generation")
+        parser.error("Qwen4 requires single-rank CPU, paged KV and ngram or mtp drafts")
     if args.gdn_backend == "fla" and device != "cuda":
         parser.error("--gdn-backend fla requires CUDA")
     if args.tp_size > 1 and device == "cuda":
@@ -104,7 +104,7 @@ def generate(args, checkpoint, device, sampling_params, parser, tp_group=None):
         if max_positions > checkpoint.config["max_position_embeddings"]:
             parser.error("prompt and output budget exceed the Qwen4 context limit")
         runner = checkpoint.qwen4_runner(tokenizer, max_positions, block_size=args.block_size or 16,
-                                         kv_blocks=args.kv_blocks)
+                                         kv_blocks=args.kv_blocks, load_mtp=args.draft_method == "mtp" and args.draft_tokens > 0)
     else:
         model = load_text_model(args.model, device=device, gdn_backend=args.gdn_backend, tp_group=tp_group,
                                 load_mtp=args.draft_method == "mtp" and args.draft_tokens > 0)

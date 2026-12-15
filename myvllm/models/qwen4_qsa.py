@@ -81,7 +81,7 @@ class QSAIndexer(nn.Module):
         state.commit(tail, state.length + len(hidden))
         return indices
 
-    def prepare(self, hidden, state, cos, sin, *, sparse_only=False):
+    def prepare(self, hidden, state, cos, sin, *, sparse_only=False, cache_only=False):
         """Stage new group keys past the committed prefix. The caller commits the tail on success."""
         start = state.length
         end = start + len(hidden)
@@ -107,6 +107,8 @@ class QSAIndexer(nn.Module):
             starts = slice(past_groups * self.group, complete * self.group, self.group)
             state.group_keys[past_groups:complete] = _rotate(
                 self.k_layernorm(means.to(k.dtype)), cos[starts], sin[starts])
+        if cache_only:
+            return None, pending[new_rows:]
         width = min(end, self.budget + self.group - 1)
         first = dense_rows if sparse_only else 0
         indices = torch.empty(len(hidden) - first, width, device=hidden.device, dtype=torch.int32)
@@ -172,7 +174,7 @@ class Qwen4SparseAttention(GatedAttention):
         state.commit(tail, state.length + len(hidden))
         return output
 
-    def prepare(self, hidden, state: QSAIndexState, pages: CPUPageView, cos, sin):
+    def prepare(self, hidden, state: QSAIndexState, pages: CPUPageView, cos, sin, *, cache_only=False):
         """Write reserved KV and stage index entries. Caller commits after its final sublayer."""
         length = len(hidden)
         start = state.length
@@ -182,13 +184,15 @@ class Qwen4SparseAttention(GatedAttention):
             raise ValueError("QSA requires a CPU page reservation matching the indexer prefix and append")
         if cos.ndim != 2 or cos.size(-1) != self.rotary_dim:
             raise ValueError("QSA RoPE width must match the checkpoint")
-        indices, tail = self.indexer.prepare(hidden, state, cos, sin, sparse_only=True)
+        indices, tail = self.indexer.prepare(hidden, state, cos, sin, sparse_only=True, cache_only=cache_only)
         angles = (cos[start:start + length, None], sin[start:start + length, None])
-        query, gate = self.q_proj(hidden).reshape(length, -1, 2 * self.head_dim).chunk(2, dim=-1)
-        query = _rotate(self.q_norm(query), *angles)
         key = _rotate(self.k_norm(self.k_proj(hidden).reshape(length, -1, self.head_dim)), *angles)
         value = self.v_proj(hidden).reshape_as(key)
         pages.store(key, value)
+        if cache_only:
+            return None, tail
+        query, gate = self.q_proj(hidden).reshape(length, -1, 2 * self.head_dim).chunk(2, dim=-1)
+        query = _rotate(self.q_norm(query), *angles)
         if self.indexer.stable and length > 1:
             dense = length - len(indices)
             rows = []

@@ -77,7 +77,7 @@ class Qwen4MoE(nn.Module):
         return (routed + shared).reshape_as(x)
 
 
-def load_qwen4_moe(directory: Path, layer_index: int, *, device="cpu") -> Qwen4MoE:
+def load_qwen4_moe(directory: Path, layer_index: int, *, device="cpu", mtp=False) -> Qwen4MoE:
     """Load one reference MoE layer in the checkpoint storage precision."""
     config = json.loads((directory / "config.json").read_text())
     cfg = SimpleNamespace(**config.get("text_config", config))
@@ -92,7 +92,8 @@ def load_qwen4_moe(directory: Path, layer_index: int, *, device="cpu") -> Qwen4M
         raise ValueError("expected dynamic block FP8 with 128 x 128 weights")
     with torch.device("meta"):
         layer = Qwen4MoE(cfg, fp8=quant is not None)
-    prefix = f"model.language_model.layers.{layer_index}.mlp."
+    root = "mtp" if mtp else "model.language_model"
+    prefix = f"{root}.layers.{layer_index}.mlp."
     if quant is not None:
         return load_fp8_layer_weights(layer, directory, prefix, device)
     return load_layer_weights(layer, directory, prefix, {}, 0, 1, device)

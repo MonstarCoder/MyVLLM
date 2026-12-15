@@ -6,7 +6,7 @@ from pathlib import Path
 from jinja2.exceptions import TemplateError
 
 from myvllm.engine import Engine
-from myvllm.checkpoint import TextCheckpoint, checkpoint_eos_ids
+from myvllm.checkpoint import TextCheckpoint, add_session_args, checkpoint_eos_ids, session_runner
 
 
 class ChatSession:
@@ -88,15 +88,16 @@ def main():
     parser.add_argument("--device", choices=("cpu", "cuda"))
     parser.add_argument("--max-new-tokens", type=int, default=128)
     parser.add_argument("--context-limit", type=int, default=4096, help="maximum cached positions per turn")
+    add_session_args(parser, prefix_entries=1)
     args = parser.parse_args()
     if not 1 <= args.max_new_tokens <= args.context_limit:
         parser.error("require 1 <= max-new-tokens <= context-limit")
     checkpoint = TextCheckpoint(args.model, tokenwise=args.qwen4_tokenwise)
-    device = checkpoint.device(args.device, parser)
-    runner, tokenizer, limit = checkpoint.chat_runner(device, args.context_limit, cache_prefix=True)
+    runner, tokenizer, limit = session_runner(checkpoint, args, parser)
     if args.max_new_tokens > limit:
         parser.error(f"max-new-tokens exceeds effective context limit {limit}")
-    engine = Engine(runner, token_budget=256, eos_ids=checkpoint_eos_ids(args.model, tokenizer))
+    engine = Engine(runner, draft_method=args.draft_method, draft_tokens=args.draft_tokens,
+                    token_budget=256, eos_ids=checkpoint_eos_ids(args.model, tokenizer))
     console(ChatSession(engine, tokenizer, limit, args.max_new_tokens))
 
 

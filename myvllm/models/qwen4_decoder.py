@@ -51,6 +51,11 @@ class Qwen4GDNDecoderLayer(_Qwen4DecoderLayer):
     @torch.inference_mode()
     def forward(self, residual: Tensor, token_ids: Tensor,
                 state: Qwen4GDNState | None = None) -> tuple[Tensor, Qwen4GDNState]:
+        residual, update, gates, state = self.advance(residual, token_ids, state)
+        return self.finish(residual, update, gates), state
+
+    def advance(self, residual, token_ids, state):
+        """Advance PLE and GDN alone, also used to restore a verified prefix."""
         if (residual.ndim != 2 or not len(residual) or token_ids.shape != (len(residual),)
                 or token_ids.dtype not in (torch.int32, torch.int64)):
             raise ValueError("expected one residual row per token ID")
@@ -71,7 +76,7 @@ class Qwen4GDNDecoderLayer(_Qwen4DecoderLayer):
             update = torch.cat(rows)
         else:
             update, gdn = self.linear_attn(x, positions=None, state=gdn)
-        return self.finish(residual, update, gates), Qwen4GDNState(gdn, ple_state)
+        return residual, update, gates, Qwen4GDNState(gdn, ple_state)
 
 
 def load_qwen4_gdn_layer(directory: Path, layer_index: int) -> Qwen4GDNDecoderLayer:

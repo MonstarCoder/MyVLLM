@@ -86,7 +86,8 @@ class Qwen4Text(nn.Module):
         return self._cos, self._sin
 
     @torch.inference_mode()
-    def forward(self, token_ids: Tensor, position: int, states: Qwen4State, pages) -> tuple[Tensor, Qwen4State]:
+    def forward(self, token_ids: Tensor, position: int, states: Qwen4State, pages, *,
+                replay=None, capture_hc=None) -> tuple[Tensor, Qwen4State]:
         """Append to reserved pages. Caller publishes returned states only on batch success."""
         if (token_ids.ndim != 1 or not len(token_ids) or token_ids.dtype not in (torch.int32, torch.int64)
                 or token_ids.device.type != "cpu"):
@@ -99,6 +100,8 @@ class Qwen4Text(nn.Module):
         cos, sin = self._angles(end)
         updated = []
         for i, layer in enumerate(self.layers):
+            if replay is not None:
+                replay.append(residual)
             previous = states[i] if states else None
             linear = layer.layer_type == "linear_attention"
             if position and not isinstance(previous, Qwen4GDNState if linear else QSAIndexState):
@@ -106,14 +109,42 @@ class Qwen4Text(nn.Module):
             residual, state = run_layer(layer, residual, token_ids, previous, pages[i], position,
                                         cos, sin, tokenwise=self.tokenwise)
             updated.append(state)
+        if capture_hc is not None:
+            capture_hc.append(residual)
         if self.tokenwise and len(residual) > 1:
             hidden = torch.cat([self.hyper_connection_mixer(row)[0] for row in residual.split(1)])
         else:
             hidden, _ = self.hyper_connection_mixer(residual)
         return hidden, tuple(updated)
 
+    @torch.inference_mode()
+    def restore(self, token_ids, position, states, replay):
+        """Rebuild only stateful operators. The accepted K/V rows are already in their pages."""
+        end = position + len(token_ids)
+        cos, sin = self._angles(end)
+        restored = []
+        for layer, previous, inputs in zip(self.layers, states, replay, strict=True):
+            rows = inputs[:len(token_ids)]
+            linear = layer.layer_type == "linear_attention"
+            if linear:
+                state = previous
+            else:
+                indexer = layer.self_attn.indexer
+                state = indexer.stage(previous, position, end)
+            size = 1 if self.tokenwise else len(rows)
+            for part, ids in zip(rows.split(size), token_ids.split(size), strict=True):
+                if linear:
+                    *_, state = layer.advance(part, ids, state)
+                else:
+                    x, _ = layer.attn_hyper_connection(part)
+                    _, tail = indexer.prepare(x, state, cos, sin, cache_only=True)
+                    state.commit(tail, state.length + len(part))
+            restored.append(state)
+        return tuple(restored)
 
-def load_qwen4_text(directory: Path, *, tokenwise: bool = False, native: bool = False) -> Qwen4Text:
+
+def load_qwen4_text(directory: Path, *, tokenwise: bool = False, native: bool = False,
+                    load_mtp: bool = False) -> Qwen4Text:
     """Load a local Qwen4 checkpoint without materializing dense copies of FP8 tables."""
     if tokenwise and native:
         raise ValueError("choose one Qwen4 execution mode")
@@ -142,4 +173,8 @@ def load_qwen4_text(directory: Path, *, tokenwise: bool = False, native: bool = 
         load = load_qwen4_gdn_layer if kind == "linear_attention" else load_qwen4_qsa_layer
         layer = load(directory, i)
         layers.append(layer if native or tokenwise else stabilize_decoder(layer))
-    return Qwen4Text(cfg, embedding, layers, mixer, head, tokenwise=tokenwise).eval().requires_grad_(False)
+    model = Qwen4Text(cfg, embedding, layers, mixer, head, tokenwise=tokenwise)
+    if load_mtp:
+        from .qwen4_mtp import load_qwen4_mtp
+        model.mtp = load_qwen4_mtp(directory, cfg)
+    return model.eval().requires_grad_(False)

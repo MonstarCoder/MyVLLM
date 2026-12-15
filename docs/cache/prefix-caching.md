@@ -1,5 +1,7 @@
 # Prefix Caching
 
+本章跟踪 Qwen3.8 的 GDN 槽位。Qwen4 还需保留 PLE 的历史和 QSA 索引，见[前缀恢复](../models/qwen4-drafts.md#前缀恢复)。
+
 两个请求都以同一组 token 开头。第二个请求可以从哪个位置开始 forward？在 Qwen 的混合模型中，恢复点必须同时具备两项数据：所有 full attention 层到该位置的 KV blocks，以及所有 GDN 层在同一位置的 conv history 和 recurrent memory。位置是下一个输入 token 的零基下标。[KV 寻址](block-pool.md) · [GDN 槽位](gdn-state-pool.md)
 
 ## 从共享前缀到独立后缀

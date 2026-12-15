@@ -1,5 +1,7 @@
 # Greedy Speculative Decoding
 
+Qwen4 使用同一套 greedy 判定，拒绝后还要恢复 PLE 和 QSA。见[主干验证](../models/qwen4-drafts.md#主干验证)。
+
 普通 greedy decode 的瓶颈之一是输入依赖：模型必须先选出 A，才能把 A 作为下一次 forward 的输入。MyVLLM 仍然只加载同一个 Qwen，完整 prompt 的 prefill 和已有历史的 KV 都照常使用。若能提前猜出几个输入，模型就有机会在一次 forward 中确认多个输出。[验证与输出选择](../../myvllm/runner.py)
 
 ## 为什么同一个模型能一次验证多个 token

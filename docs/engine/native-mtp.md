@@ -1,5 +1,7 @@
 # Native Multi-Token Prediction
 
+Qwen4 从输出混合前的四路 residual 生成候选，见[Qwen4 草稿层](../models/qwen4-drafts.md#四路输入如何生成草稿)。
+
 Qwen3.8-27B 的文本 checkpoint 自带一层 Multi-Token Prediction（MTP）。生成时，MTP 每步提出一个候选，可以连续提议多步。目标模型（Qwen 主干加输出头）一次验证这些候选，决定本轮交付哪些 token。草稿可以是上下文中从未出现过的 token。[草稿层](../../myvllm/models/mtp.py) · [目标模型验证](speculative-decoding.md)
 
 ## 从 hidden state 到下一个 token

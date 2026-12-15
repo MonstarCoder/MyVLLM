@@ -15,6 +15,7 @@
 | [DFlash2 Block Drafting](engine/dflash2.md) | 多个 MASK 怎样并行得到候选？部分拒绝后下一块读哪些目标层特征？ |
 | [DecoderLayer、full attention 与 GDN](models/model-forward.md) | 一个 token 经过哪些运算？追加 KV 要搬多少字节？KV 和 GDN 的跨块状态各用什么精度？ |
 | [Qwen4 CPU 文本推理](models/qwen4-text.md) | 如何运行 40 层文本主干、隔离请求状态，并验证不同切块下的 logits 和专家复用？ |
+| [Qwen4 前缀复用与投机解码](models/qwen4-drafts.md) | MTP 如何读取四路 residual？草稿被拒后如何恢复 GDN、PLE 和 QSA？ |
 | [Qwen4 Gated Residual](models/qwen4-residual.md) | 一个子层如何从四路 residual 读出一个向量，并把结果写回四路？ |
 | [Qwen4 QSA indexer 与分页 Attention](models/qwen4-qsa.md) | 第 2052 个 token 怎样从 513 个完整组里选出 512 组，再从物理页读取 K/V？ |
 | [Qwen4 n-gram embedding](models/qwen4-ple.md) | 跨 chunk 后怎样找到相同的 16 行 embedding，并延续短卷积？ |

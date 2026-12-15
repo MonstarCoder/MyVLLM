@@ -1,11 +1,11 @@
-"""Block-hash lookup for full KV blocks and matching immutable GDN checkpoints."""
+"""Block-hash lookup for full KV blocks and matching immutable model state."""
 from collections import OrderedDict
 from dataclasses import dataclass
 from hashlib import sha256
 from struct import pack
 
 from .block_pool import BlockPool
-from .gdn_pool import GDNSlot, GDNStatePool
+from .gdn_pool import GDNStatePool
 from .paged_kv import PagedKVCache
 
 
@@ -37,7 +37,7 @@ class _BlockChain:
 @dataclass
 class _Checkpoint:
     chain: _BlockChain
-    state: GDNSlot
+    state: object
     mtp_next: int | None = None
 
 
@@ -50,7 +50,7 @@ class _Prompt:
 
 
 class PrefixCache:
-    def __init__(self, kv: PagedKVCache, gdn: GDNStatePool, block_size: int,
+    def __init__(self, kv: PagedKVCache, gdn: GDNStatePool | None, block_size: int,
                  interval: int, capacity: int):
         self.kv = kv
         self.gdn = gdn
@@ -60,14 +60,15 @@ class PrefixCache:
         self._entries: OrderedDict[bytes, _Checkpoint] = OrderedDict()
         self._prompts: dict[int, _Prompt] = {}
 
-    def prepare(self, request_id: int, tokens: tuple[int, ...], precision: str, *, mtp: bool = False) -> tuple[int, GDNSlot | None]:
+    def prepare(self, request_id: int, tokens: tuple[int, ...], precision: str, *, mtp: bool = False) -> tuple[int, object | None]:
         previous = self._prompts.get(request_id)
         if previous is not None:
             # A failed first batch can re-enter admission before host progress commits.
             if previous.precision == precision:
                 return previous.start, None
             self.kv.release(request_id)
-            self.gdn.release(request_id)
+            if self.gdn is not None:
+                self.gdn.release(request_id)
             self.release(request_id)
 
         keys = []
@@ -90,7 +91,8 @@ class PrefixCache:
                 try:
                     self.kv.attach(request_id, entry.chain.materialize())
                     try:
-                        self.gdn.attach(request_id, entry.state)
+                        if self.gdn is not None:
+                            self.gdn.attach(request_id, entry.state)
                     except BaseException:
                         self.kv.release(request_id)
                         raise
@@ -107,7 +109,8 @@ class PrefixCache:
             return False
         _, entry = self._entries.popitem(last=False)
         entry.chain.drop(self.kv.pool)
-        self.gdn.drop(entry.state)
+        if self.gdn is not None:
+            self.gdn.drop(entry.state)
         return True
 
     def make_room(self, position: int, count: int) -> None:
@@ -116,7 +119,8 @@ class PrefixCache:
         while self._entries and self.kv.pool.num_free_blocks < needed:
             self.evict_oldest()
 
-    def commit(self, request_id: int, end: int, final: bool, precision: str, mtp_next: int | None = None) -> None:
+    def commit(self, request_id: int, end: int, final: bool, precision: str,
+               mtp_next: int | None = None, *, snapshot=None) -> None:
         prompt = self._prompts.get(request_id)
         if prompt is None:
             return
@@ -127,7 +131,7 @@ class PrefixCache:
         if end % self.interval == 0:
             key = prompt.keys[end // self.interval - 1]
             try:
-                self._store(request_id, key, prompt, mtp_next)
+                self._store(request_id, key, prompt, mtp_next, snapshot)
             except MemoryError:
                 # Forward already committed. A failed optional cache insertion
                 # must not force the engine to retry a successful step.
@@ -136,7 +140,7 @@ class PrefixCache:
         if final:
             self.release(request_id)
 
-    def _store(self, request_id: int, key: bytes, prompt: _Prompt, mtp_next: int | None = None) -> None:
+    def _store(self, request_id: int, key: bytes, prompt: _Prompt, mtp_next, snapshot) -> None:
         previous = self._entries.get(key)
         if previous is not None and (previous.mtp_next is not None or mtp_next is None):
             self._entries.move_to_end(key)
@@ -147,11 +151,16 @@ class PrefixCache:
         chain = _BlockChain(parent, suffix, total)
         self.kv.pool.retain(suffix)
         try:
-            state = self.gdn.pin(request_id)
+            # GDN pool slots need explicit pins. Qwen4 snapshots own their
+            # state via tensor references and die with the checkpoint.
+            state = self.gdn.pin(request_id) if self.gdn is not None else snapshot
+            if state is None:
+                raise ValueError("prefix checkpoint requires a model state")
             try:
                 self._entries[key] = _Checkpoint(chain, state, mtp_next)
             except BaseException:
-                self.gdn.drop(state)
+                if self.gdn is not None:
+                    self.gdn.drop(state)
                 raise
         except BaseException:
             self.kv.pool.drop(suffix)
@@ -164,7 +173,8 @@ class PrefixCache:
             # A target-only checkpoint can now also serve MTP requests. Live
             # readers and descendants retain their own references to its pages.
             previous.chain.drop(self.kv.pool)
-            self.gdn.drop(previous.state)
+            if self.gdn is not None:
+                self.gdn.drop(previous.state)
             self._entries.move_to_end(key)
         if len(self._entries) > self.capacity:
             self.evict_oldest()

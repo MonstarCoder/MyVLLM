@@ -69,6 +69,11 @@ class Qwen4TextTest(unittest.TestCase):
             table + "ngram_embedding.shard_0.weight": torch.randn(18, 2, generator=rng).to(torch.float8_e4m3fn),
             table + "ngram_embedding.weight_scale": torch.tensor([.5], dtype=torch.bfloat16),
         })
+        from myvllm.models.qwen4_mtp import Qwen4MTP
+        cfg.mtp_num_hidden_layers = 1
+        cfg.mtp = dict(num_hidden_layers=1, layer_types=["full_attention"], rope_theta=10000)
+        add("mtp", Qwen4MTP(cfg))
+        add("mtp.layers.0.mlp", Qwen4MoE(cfg, fp8=True))
         config = dict(text_config=vars(cfg), quantization_config=dict(
             quant_method="fp8", weight_block_size=[128, 128], activation_scheme="dynamic"))
         tmp = tempfile.TemporaryDirectory()
@@ -247,7 +252,7 @@ class Qwen4TextTest(unittest.TestCase):
         with patch.object(runner.paged_kv, "reserve", wraps=runner.paged_kv.reserve) as reserve, \
                 patch.object(model.lm_head, "forward", wraps=model.lm_head.forward) as project:
             result = runner.execute(batch(5, 8))
-            reserve.assert_called_once_with(0, 5, 3, ())
+            reserve.assert_called_once_with(0, 5, 3, (), mtp=False)
             project.assert_called_once()
         self.assertEqual(result, fresh.execute(batch(5, 8)))
         torch.testing.assert_close(runner._requests[0][1][3].group_keys, fresh._requests[0][1][3].group_keys,
@@ -381,10 +386,39 @@ class Qwen4TextTest(unittest.TestCase):
                 self.assertFalse(session.engine.has_requests)
 
     @unittest.skipUnless(importlib.util.find_spec("transformers"), "install model extra")
+    def test_draft_cli_and_chat_match_plain_generation(self):
+        from myvllm import chat, generate
+
+        self.save_tokenizer()
+        outputs = []
+        for method in (None, "ngram", "mtp"):
+            flags = ["--draft-method", method, "--draft-tokens", "2"] if method else []
+            common = [str(self.path), "--max-new-tokens", "6", *flags]
+            output = StringIO()
+            with patch("sys.argv", ["generate", *common, "3 1 4 3 1 4"]), redirect_stdout(output):
+                generate.main()
+            with patch("sys.argv", ["chat", *common]), patch.object(chat, "console") as console:
+                chat.main()
+            session = console.call_args.args[0]
+            runner = session.engine._runner
+            self.assertEqual(runner.supports_mtp, method == "mtp")
+            self.assertEqual(runner.prefix_interval, 16)
+            self.assertEqual(runner.prefix_cache.capacity, 1)
+            outputs.append((output.getvalue(), session.reply("3 1 4 " * 6), session.reply("5")))
+        self.assertEqual(outputs[0], outputs[1])
+        self.assertEqual(outputs[0], outputs[2])
+        for flags in (["--prefix-cache-entries", "0", "--prefix-interval", "16"],
+                      ["--prefix-interval", "5"], ["--draft-tokens", "-1"]):
+            with patch("sys.argv", ["chat", str(self.path), *flags]), redirect_stderr(StringIO()), \
+                    self.assertRaises(SystemExit):
+                chat.main()
+
+    @unittest.skipUnless(importlib.util.find_spec("transformers"), "install model extra")
     def test_unsupported_modes_rejected_before_load(self):
         from myvllm import generate
 
-        for flags in (["--device", "cuda"], ["--kv-cache", "contiguous"], ["--draft-tokens", "1"],
+        for flags in (["--device", "cuda"], ["--kv-cache", "contiguous"],
+                      ["--draft-tokens", "1", "--draft-method", "dflash2", "--draft-model", "bad"],
                       ["--overlap-scheduling"], ["--decode-graph-buckets", "1"]):
             with self.subTest(flags=flags), patch("sys.argv", ["generate", str(self.path), "3", *flags]), \
                     redirect_stderr(StringIO()) as errors, self.assertRaises(SystemExit):
@@ -410,16 +444,213 @@ class Qwen4TextTest(unittest.TestCase):
                 models = await (await client.get("/v1/models")).json()
                 self.assertEqual(models["data"][0]["id"], "Qwen4-35B-A3B")
                 body = {"model": "Qwen4-35B-A3B", "messages": [{"role": "user", "content": "3 1 4"}],
-                        "max_tokens": 2}
+                        "max_tokens": 5}
                 response = await client.post("/v1/chat/completions", json=body)
                 self.assertEqual(response.status, 200)
                 payload = await response.json()
                 self.assertEqual(payload["usage"]["prompt_tokens"], 4)
                 self.assertEqual(payload["choices"][0]["message"]["role"], "assistant")
 
-        for flags in ([], ["--qwen4-tokenwise"]):
+        for flags in ([], ["--qwen4-tokenwise"], ["--draft-method", "mtp", "--draft-tokens", "2",
+                                                  "--prefix-cache-entries", "1", "--prefix-interval", "16"]):
             with self.subTest(flags=flags):
-                args = ["serve", str(self.path), "--token-budget", "2"]
+                args = ["serve", str(self.path), "--token-budget", "3"]
                 with patch("sys.argv", args + flags), patch.object(serve.web, "run_app") as run:
                     serve.main()
                 asyncio.run(request(run.call_args.args[0]))
+
+    def assert_request_equal(self, runner, fresh, key):
+        import torch
+        from myvllm.models.qwen4_qsa import QSAIndexState
+
+        def values(source):
+            length, states, _ = source._requests[key]
+            result = [length]
+            if key in source._mtp_states:
+                residual, index = source._mtp_states[key]
+                result.append(residual)
+                if index is not None:
+                    states += (index,)
+            for state in states:
+                if isinstance(state, QSAIndexState):
+                    groups, tail = divmod(length, 2)
+                    self.assertEqual(state.length, length)
+                    result.extend([state.group_keys[:groups], state.tail[:tail]])
+                else:
+                    result.extend([state.gdn.memory, state.gdn.history])
+                    if state.ple is not None:
+                        result.extend([state.ple.token_history, state.ple.conv_history])
+            slots = [source.paged_kv.pool.slot_at(key, i) for i in range(length)]
+            for buffers in source.paged_kv._buffers.values():
+                result.extend(tensor[slots] for tensor in buffers)
+            return result
+
+        torch.testing.assert_close(values(runner), values(fresh), rtol=0, atol=0)
+
+    def test_prefix_forks_copy_qsa_on_append_and_survive_eviction(self):
+        from myvllm import BatchItem, Phase
+        from myvllm.qwen4_runner import Qwen4Runner
+
+        runner = Qwen4Runner(self.model, kv_blocks=8, block_size=3, prefix_cache_entries=1)
+        fresh = Qwen4Runner(self.model, kv_blocks=8, block_size=3)
+        prompt = self.tokens[:10]
+        self.assertEqual(runner.prepare_prefill(0, prompt), 0)
+        for start in (0, 3, 6):
+            runner.execute((BatchItem(0, Phase.PREFILL, start, prompt[start:start+3], False),))
+        runner.release(0)
+        self.assertEqual(runner.paged_kv.pool.num_free_blocks, 5)
+        self.assertEqual(runner.prepare_prefill(3, prompt[:9]), 0)  # must run at least one prompt row
+        runner.release(3)
+        for key in (1, 2):
+            self.assertEqual(runner.prepare_prefill(key, prompt), 9)
+            fresh.execute((BatchItem(key, Phase.PREFILL, 0, prompt[:9], False),))
+        self.assertEqual(runner.paged_kv.pool.block_table(1), runner.paged_kv.pool.block_table(2))
+        self.assertTrue(runner.prefix_cache.evict_oldest())
+        for key in (1, 2):
+            item = BatchItem(key, Phase.PREFILL, 9, (key, 4), True)
+            self.assertEqual(runner.execute((item,)), fresh.execute((item,)))
+        for key in (1, 2):
+            self.assert_request_equal(runner, fresh, key)
+            runner.release(key)
+        self.assertEqual(runner.paged_kv.pool.num_free_blocks, 8)
+
+    def test_draft_rejection_restores_all_states_without_rerunning_experts(self):
+        from myvllm import BatchItem, Phase
+        from myvllm.models.qwen4_text import load_qwen4_text
+        from myvllm.qwen4_runner import Qwen4Runner
+
+        for tokenwise in (False, True):
+            model = load_qwen4_text(self.path, tokenwise=tokenwise)
+            prompt = BatchItem(0, Phase.PREFILL, 0, self.tokens[:5], True)
+            oracle = Qwen4Runner(model, kv_blocks=6, block_size=2)
+            chain = [oracle.execute((prompt,))[0]]
+            for i in range(4):
+                chain.append(oracle.execute((BatchItem(0, Phase.DECODE, 5+i, (chain[-1],), True),))[0])
+            for count in (1, 2, 3, 4):
+                with self.subTest(tokenwise=tokenwise, count=count):
+                    runner = Qwen4Runner(model, kv_blocks=6, block_size=2)
+                    runner.execute((prompt,))
+                    tokens = chain[:4]
+                    if count < 4:
+                        tokens[count] = (tokens[count] + 1) % 32
+                    item = BatchItem(0, Phase.DECODE, 5, tuple(tokens), True, verifies_draft=True)
+                    experts = model.layers[0].mlp.experts
+                    with patch.object(experts, "forward", wraps=experts.forward) as calls:
+                        self.assertEqual(runner.execute((item,))[0], tuple(chain[1:count+1]))
+                        self.assertEqual(calls.call_count, 4 if tokenwise else 1)
+                    self.assertEqual(runner._requests[0][0], 5 + count)
+                    self.assertEqual(runner.paged_kv.pool.num_free_blocks, 6 - (6 + count) // 2)
+                    for i in range(count, 4):
+                        runner.execute((BatchItem(0, Phase.DECODE, 5+i, (chain[i],), True),))
+                    self.assert_request_equal(runner, oracle, 0)
+
+    def test_mtp_prefix_successor_and_speculative_failure_retry(self):
+        from myvllm import BatchItem, Phase
+        from myvllm.models.qwen4_text import load_qwen4_text
+        from myvllm.qwen4_runner import Qwen4Runner
+
+        model = load_qwen4_text(self.path, load_mtp=True)
+        runner = Qwen4Runner(model, kv_blocks=6, block_size=2, prefix_cache_entries=1)
+        fresh = Qwen4Runner(model, kv_blocks=6, block_size=2)
+        prompt = self.tokens[:5]
+        self.assertEqual(runner.prepare_mtp_prefill(1, prompt), 0)
+        prefix = BatchItem(1, Phase.PREFILL, 0, prompt[:4], False, uses_mtp=True, next_prompt_token=prompt[4])
+        runner.execute((prefix,))
+        runner.release(1)
+        self.assertEqual(runner.prepare_mtp_prefill(2, prompt[:4] + (7,)), 0)
+        runner.release(2)
+        self.assertEqual(runner.prepare_mtp_prefill(1, prompt), 4)
+        fresh.execute((prefix,))
+        final = BatchItem(1, Phase.PREFILL, 4, prompt[4:], True, uses_mtp=True, remaining=10)
+        token = runner.execute((final,))[1]
+        self.assertEqual(token, fresh.execute((final,))[1])
+        self.assert_request_equal(runner, fresh, 1)
+        item = BatchItem(1, Phase.DECODE, 5, (token,), True, uses_mtp=True, mtp_limit=3, remaining=9)
+        indexer = model.mtp.layers[0].self_attn.indexer
+        with runner.paged_kv.reserve(1, 5, 1, (), mtp=True) as pages, \
+                patch.object(indexer, "stage", wraps=indexer.stage) as stage:
+            first = model.mtp.propose(model, runner._mtp_states[1], pages[-1], 5, 1, 32, model._angles(6))
+            stage.assert_not_called()
+            hidden, _ = model.mtp.hyper_connection_mixer(runner._mtp_states[1][0])
+            self.assertEqual(first, (model.lm_head(hidden).argmax().item(),))
+        runner.paged_kv.trim(1, 5)
+        before = runner.paged_kv.pool.num_free_blocks
+        with patch.object(model.layers[-1].mlp, "forward", side_effect=RuntimeError("injected")):
+            with self.assertRaisesRegex(RuntimeError, "injected"):
+                runner.execute((item,))
+        self.assertEqual(runner.paged_kv.pool.num_free_blocks, before)
+        self.assert_request_equal(runner, fresh, 1)
+        with patch.object(model.mtp, "propose", wraps=model.mtp.propose) as propose:
+            result = runner.execute((item,))[1]
+            propose.assert_called_once()
+        for i, predicted in enumerate(result):
+            step = BatchItem(1, Phase.DECODE, 5+i, (token,), True, uses_mtp=True, remaining=9-i)
+            token = fresh.execute((step,))[1]
+            self.assertEqual(token, predicted)
+        self.assert_request_equal(runner, fresh, 1)
+        runner.release(1)
+        self.assertFalse(runner._mtp_states)
+
+    def test_mtp_partial_acceptance_peer_rollback_and_early_eos(self):
+        from dataclasses import replace
+        from myvllm import BatchItem, Phase
+        from myvllm.models.qwen4_text import load_qwen4_text
+        from myvllm.qwen4_runner import Qwen4Runner
+
+        model = load_qwen4_text(self.path, load_mtp=True)
+        runner = Qwen4Runner(model, kv_blocks=12, block_size=2)
+        oracle = Qwen4Runner(model, kv_blocks=12, block_size=2)
+        prompts = tuple(BatchItem(i, Phase.PREFILL, 0, self.tokens[:5], True, uses_mtp=True, remaining=12)
+                        for i in (0, 1))
+        tokens = runner.execute(prompts)
+        self.assertEqual(tokens, oracle.execute(prompts))
+        item = BatchItem(0, Phase.DECODE, 5, (tokens[0],), True, uses_mtp=True, mtp_limit=3, remaining=11)
+        # Fail after the first request has trimmed its tentative suffix and rewritten its MTP pairs.
+        peer = replace(item, request_id=1)
+        before = runner.paged_kv.pool.num_free_blocks
+        with patch.object(model.mtp, "propose", side_effect=[(0, 1, 2), RuntimeError("peer")]), \
+                self.assertRaisesRegex(RuntimeError, "peer"):
+            runner.execute((item, peer))
+        self.assertEqual(runner.paged_kv.pool.num_free_blocks, before)
+        for key in (0, 1):
+            self.assert_request_equal(runner, oracle, key)
+
+        one = replace(item, mtp_limit=0)
+        first = oracle.execute((one,))[0]
+        second = oracle.execute((replace(one, position=6, token_ids=(first,), remaining=10),))[0]
+        partial = (first, (second + 1) % 32, 0)
+        with patch.object(model.mtp, "propose", return_value=partial):
+            self.assertEqual(runner.execute((item,))[0], (first, second))
+            eos = replace(peer, eos_ids=frozenset({first}))
+            self.assertEqual(runner.execute((eos,))[1], (first,))
+        self.assert_request_equal(runner, oracle, 0)
+        self.assertEqual(runner._requests[1][0], 6)
+        self.assertEqual(runner._mtp_states[1], (None, None))
+        for key in (0, 1):
+            runner.release(key)
+        self.assertEqual(runner.paged_kv.pool.num_free_blocks, 12)
+
+    def test_engine_mtp_and_ngram_match_greedy_with_cache_pressure(self):
+        from myvllm import Engine
+        from myvllm.models.qwen4_text import load_qwen4_text
+        from myvllm.qwen4_runner import Qwen4Runner
+
+        model = load_qwen4_text(self.path, load_mtp=True)
+        prompt = self.tokens[:7]
+        outputs = []
+        for method, window in (("ngram", 0), ("ngram", 3), ("mtp", 3)):
+            runner = Qwen4Runner(model, kv_blocks=7, block_size=2, prefix_cache_entries=3)
+            engine = Engine(runner, token_budget=4, prefill_chunk_size=3, draft_method=method, draft_tokens=window)
+            for seq in (prompt, prompt, prompt[::-1]):
+                engine.add_request(seq, max_new_tokens=8)
+                result = []
+                while engine.has_requests:
+                    result.extend(e.token_id for e in engine.step())
+                outputs.append(result)
+                self.assertFalse(runner._requests)
+                self.assertFalse(runner._mtp_states)
+            while runner.prefix_cache.evict_oldest():
+                pass
+            self.assertEqual(runner.paged_kv.pool.num_free_blocks, 7)
+        self.assertEqual(outputs[:3], outputs[3:6])
+        self.assertEqual(outputs[:3], outputs[6:])
